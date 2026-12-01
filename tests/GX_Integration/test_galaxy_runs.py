@@ -6,6 +6,7 @@ from unittest.mock import DEFAULT, MagicMock
 from urllib.parse import unquote
 
 import asyncio
+import re
 import pytest
 from bioblend import ConnectionError as GalaxyConnectionError
 
@@ -528,7 +529,7 @@ def test_invalid_body_is_400_and_a_repeat_is_200():
     assert [r["id"] for r in listed["items"]] == [first.json()["id"]] and listed["next_cursor"] is None
 
 
-# ---------------------------------------------------------------- outputs across threads
+# ---------------------------------------------------------------- files across threads
 
 def _ended_run(run_id, thread_id, created_at, outputs):
     return {"id": run_id, "thread_id": thread_id, "proposal_id": "p", "client_request_id": run_id,
@@ -548,44 +549,107 @@ def _store_with_runs():
 
 
 async def test_outputs_of_every_thread_newest_run_first_and_only_the_callers():
-    listed = await _service(_fake_gi(), _store_with_runs()).list_outputs()
+    listed = await _service(_fake_gi(), _store_with_runs()).list_files()
     assert listed["next_cursor"] is None
     assert [(o["id"], o["thread_id"], o["run_id"]) for o in listed["items"]] == [
         ("d3", "t2", "run_b"), ("d1", "t1", "run_a"), ("d2", "t1", "run_a")]
-    assert listed["items"][0] == {"id": "d3", "name": "d3.txt", "format": "txt", "thread_id": "t2",
+    assert listed["items"][0] == {"src": "hda", "id": "d3", "name": "d3.txt", "format": "txt", "state": "ok",
+                                  "thread_id": "t2",
                                   "run_id": "run_b", "created_at": "2026-11-02T10:00:00Z"}
 
 
-async def test_no_runs_no_outputs():
-    assert await _service(_fake_gi()).list_outputs() == {"items": [], "next_cursor": None}
+async def test_no_runs_no_files():
+    assert await _service(_fake_gi()).list_files() == {"items": [], "next_cursor": None}
 
 
 async def test_pages_return_every_output_once_even_when_a_run_starts_between_pages():
     store = _store_with_runs()
     svc = _service(_fake_gi(), store)
-    first = await svc.list_outputs(limit=2)
+    first = await svc.list_files(limit=2)
     assert [o["id"] for o in first["items"]] == ["d3", "d1"] and first["next_cursor"]
     store.runs[("alice", "run_new")] = _ended_run("run_new", "t3", "2026-11-04T10:00:00Z", ["d7"])
-    second = await svc.list_outputs(cursor=first["next_cursor"], limit=2)
+    second = await svc.list_files(cursor=first["next_cursor"], limit=2)
     assert [o["id"] for o in second["items"]] == ["d2"] and second["next_cursor"] is None
 
 
 async def test_a_run_still_going_lists_the_outputs_galaxy_has_finished():
     svc = _service(_fake_gi())
     run, _ = await svc.start_run("t1", "prop_8", "req-1", TARGET, INPUTS, {})
-    listed = await svc.list_outputs()
+    listed = await svc.list_files()
     assert [(o["id"], o["run_id"]) for o in listed["items"]] == [("o1", run["id"])]  # j2 is still running
 
 
-def test_outputs_route_pages_and_refuses_a_bad_cursor_or_limit():
+async def test_paging_a_run_whose_earlier_job_finishes_later_neither_skips_nor_repeats():
+    gi = _fake_gi()
+    jobs = {"j1": {"id": "j1", "state": "running", "outputs": {"out1": {"id": "o1", "src": "hda"}}},
+            "j2": {"id": "j2", "state": "ok", "outputs": {"out1": {"id": "o2", "src": "hda"}}}}
+    gi.jobs.show_job.side_effect = lambda job_id, full_details=False: dict(jobs[job_id])
+    store = MemoryStore()
+    store.runs[("alice", "run_old")] = _ended_run("run_old", "t1", "2026-11-01T10:00:00Z", ["d1"])
+    svc = _service(gi, store)
+    await svc.start_run("t2", "prop_8", "req-1", TARGET, INPUTS, {})
+
+    first = await svc.list_files(limit=1)
+    assert [o["id"] for o in first["items"]] == ["o2"] and first["next_cursor"]
+    jobs["j1"]["state"] = "ok"  # Galaxy now lists j1's output before j2's
+    second = await svc.list_files(cursor=first["next_cursor"], limit=5)
+
+    assert [o["id"] for o in second["items"]] == ["o1", "d1"] and second["next_cursor"] is None
+
+
+async def test_a_run_galaxy_cant_read_keeps_its_stored_outputs_and_the_rest_are_listed():
+    gi = _fake_gi()
+    store = MemoryStore()
+    store.runs[("alice", "run_done")] = _ended_run("run_done", "t1", "2026-11-01T10:00:00Z", ["d1"])
+    going = {**_ended_run("run_going", "t2", "2026-11-02T10:00:00Z", ["d5"]),
+             "status": "running", "galaxy_state": "running", "job_ids": ["j1", "j2"]}
+    store.runs[("alice", "run_going")] = going
+    gi.jobs.show_job.side_effect = GalaxyConnectionError("down", body="{}", status_code=500)
+
+    page = _client(_service(gi, store)).get("/v1/galaxy/files")
+
+    assert page.status_code == 200
+    assert [(o["id"], o["run_id"]) for o in page.json()["items"]] == [("d5", "run_going"), ("d1", "run_done")]
+
+
+def _passes_file_service_checks(item):
+    """The file service's item checks, as #106 lists them; one failing item rejects its whole page."""
+    def str_or_none(v):
+        return v is None or isinstance(v, str)
+    return (item.get("src") in ("hda", "hdca") and isinstance(item.get("id"), str)
+            and all(str_or_none(item.get(k)) for k in ("name", "state", "format", "collection_type"))
+            and ("hid" not in item or (isinstance(item["hid"], int) and not isinstance(item["hid"], bool)))
+            and isinstance(item.get("thread_id"), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", item["thread_id"])
+            and ("run_id" not in item or (isinstance(item["run_id"], str) and 1 <= len(item["run_id"]) <= 128)))
+
+
+async def test_every_file_passes_the_file_service_checks():
+    store = _store_with_runs()
+    svc = _service(_fake_gi(), store)
+    await svc.start_run("t1", "prop_8", "req-1", TARGET, INPUTS, {})  # a run still going, read from Galaxy
+    items = _client(svc).get("/v1/galaxy/files").json()["items"]
+    assert len(items) == 4
+    assert all(_passes_file_service_checks(i) for i in items), items
+    assert {(i["src"], i["state"]) for i in items} == {("hda", "ok")}
+
+
+async def test_a_run_whose_thread_id_the_file_service_cant_accept_is_left_out():
+    store = _store_with_runs()
+    for run_id, thread_id in [("run_dot", "chat.42"), ("run_space", "my chat"), ("run_long", "t" * 257)]:
+        store.runs[("alice", run_id)] = _ended_run(run_id, thread_id, "2026-11-05T10:00:00Z", [f"x_{run_id}"])
+    listed = await _service(_fake_gi(), store).list_files()
+    assert [o["id"] for o in listed["items"]] == ["d3", "d1", "d2"]
+
+
+def test_files_route_pages_and_refuses_a_bad_cursor_or_limit():
     client = _client(_service(_fake_gi(), _store_with_runs()))
-    page = client.get("/v1/galaxy/outputs", params={"limit": 2})
+    page = client.get("/v1/galaxy/files", params={"limit": 2})
     assert page.status_code == 200 and [o["id"] for o in page.json()["items"]] == ["d3", "d1"]
-    rest = client.get("/v1/galaxy/outputs", params={"cursor": page.json()["next_cursor"]}).json()
+    rest = client.get("/v1/galaxy/files", params={"cursor": page.json()["next_cursor"]}).json()
     assert [o["id"] for o in rest["items"]] == ["d2"] and rest["next_cursor"] is None
-    assert client.get("/v1/galaxy/outputs", params={"cursor": "not-a-cursor"}).status_code == 400
-    assert client.get("/v1/galaxy/outputs", params={"limit": 0}).status_code == 400
-    assert client.get("/v1/galaxy/outputs", params={"limit": 201}).status_code == 400
+    assert client.get("/v1/galaxy/files", params={"cursor": "not-a-cursor"}).status_code == 400
+    assert client.get("/v1/galaxy/files", params={"limit": 0}).status_code == 400
+    assert client.get("/v1/galaxy/files", params={"limit": 201}).status_code == 400
 
 
 # ---------------------------------------------------------------- 401/403 and file readiness
