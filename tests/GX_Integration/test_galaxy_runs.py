@@ -579,6 +579,39 @@ async def test_a_run_still_going_lists_the_outputs_galaxy_has_finished():
     assert [(o["id"], o["run_id"]) for o in listed["items"]] == [("o1", run["id"])]  # j2 is still running
 
 
+async def test_paging_a_run_whose_earlier_job_finishes_later_neither_skips_nor_repeats():
+    gi = _fake_gi()
+    jobs = {"j1": {"id": "j1", "state": "running", "outputs": {"out1": {"id": "o1", "src": "hda"}}},
+            "j2": {"id": "j2", "state": "ok", "outputs": {"out1": {"id": "o2", "src": "hda"}}}}
+    gi.jobs.show_job.side_effect = lambda job_id, full_details=False: dict(jobs[job_id])
+    store = MemoryStore()
+    store.runs[("alice", "run_old")] = _ended_run("run_old", "t1", "2026-11-01T10:00:00Z", ["d1"])
+    svc = _service(gi, store)
+    await svc.start_run("t2", "prop_8", "req-1", TARGET, INPUTS, {})
+
+    first = await svc.list_files(limit=1)
+    assert [o["id"] for o in first["items"]] == ["o2"] and first["next_cursor"]
+    jobs["j1"]["state"] = "ok"  # Galaxy now lists j1's output before j2's
+    second = await svc.list_files(cursor=first["next_cursor"], limit=5)
+
+    assert [o["id"] for o in second["items"]] == ["o1", "d1"] and second["next_cursor"] is None
+
+
+async def test_a_run_galaxy_cant_read_keeps_its_stored_outputs_and_the_rest_are_listed():
+    gi = _fake_gi()
+    store = MemoryStore()
+    store.runs[("alice", "run_done")] = _ended_run("run_done", "t1", "2026-11-01T10:00:00Z", ["d1"])
+    going = {**_ended_run("run_going", "t2", "2026-11-02T10:00:00Z", ["d5"]),
+             "status": "running", "galaxy_state": "running", "job_ids": ["j1", "j2"]}
+    store.runs[("alice", "run_going")] = going
+    gi.jobs.show_job.side_effect = GalaxyConnectionError("down", body="{}", status_code=500)
+
+    page = _client(_service(gi, store)).get("/v1/galaxy/files")
+
+    assert page.status_code == 200
+    assert [(o["id"], o["run_id"]) for o in page.json()["items"]] == [("d5", "run_going"), ("d1", "run_done")]
+
+
 def _passes_file_service_checks(item):
     """The file service's item checks, as #106 lists them; one failing item rejects its whole page."""
     def str_or_none(v):

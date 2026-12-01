@@ -71,19 +71,37 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _make_cursor(run_key: Tuple[str, str], index: int) -> str:
-    raw = json.dumps([run_key[0], run_key[1], index]).encode()
+def _make_cursor(run_key: Tuple[str, str], dataset_id: str) -> str:
+    raw = json.dumps([run_key[0], run_key[1], dataset_id]).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def _read_cursor(cursor: str) -> Tuple[Tuple[str, str], int]:
+def _read_cursor(cursor: str) -> Tuple[Tuple[str, str], str]:
     try:
-        created_at, run_id, index = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-        if not (isinstance(created_at, str) and isinstance(run_id, str) and isinstance(index, int)):
+        created_at, run_id, dataset_id = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if not all(isinstance(v, str) for v in (created_at, run_id, dataset_id)):
             raise ValueError
     except (ValueError, TypeError, binascii.Error):
         raise GalaxyRunsError(400, "Unknown cursor")
-    return (created_at, run_id), index
+    return (created_at, run_id), dataset_id
+
+
+def _first_seen_order(before: List[Dict[str, Any]], now: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """`now`, with the outputs already in `before` kept in their order and new ones after them.
+
+    Galaxy lists a tool run's outputs in job order once each job is ok, so a job finishing late would
+    otherwise move its output ahead of ones already listed (and paged past).
+    """
+    now_by_id = {o["id"]: o for o in now}
+    kept = [now_by_id[o["id"]] for o in before if o.get("id") in now_by_id]
+    kept_ids = {o["id"] for o in kept}
+    return kept + [o for o in now if o["id"] not in kept_ids]
+
+
+def _unlisted(outputs: List[Dict[str, Any]], last_given: str) -> List[Dict[str, Any]]:
+    """The outputs after the one a cursor named; all of them if it is gone (a repeat is better than a skip)."""
+    ids = [o["id"] for o in outputs]
+    return outputs[ids.index(last_given) + 1:] if last_given in ids else outputs
 
 
 def public_run(run: Dict[str, Any]) -> Dict[str, Any]:
@@ -572,27 +590,49 @@ class GalaxyRuns:
         """The outputs of every run of the user, across threads: newest run first, a run's outputs in order.
 
         Items take the file service's shape (`src` "hda", `state` "ok"). Runs whose thread id the file service
-        can't accept are left out. The cursor names the last output given, so runs started between pages don't
-        repeat or skip any.
+        can't accept are left out. A run Galaxy can't be read for lists its stored outputs.
+
+        The cursor names the run and dataset id of the last output given: runs started between pages are not
+        listed (nothing repeats or is skipped), and a run's outputs keep the order they were first seen in, so one
+        still going adds new outputs after those already given. If the named output has left its run, the run is
+        listed again from its start.
         """
         after = _read_cursor(cursor) if cursor else None
         runs = [r for r in await self.store.list_user_runs(self.username)
                 if FILE_SERVICE_THREAD_ID.fullmatch(r.get("thread_id") or "")]
-        runs = await asyncio.gather(*(self._fresh(r) for r in runs))
+        runs = await asyncio.gather(*(self._fresh_or_stored(r) for r in runs))
         runs = sorted(runs, key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
         items: List[Dict[str, Any]] = []
+        last_key: Tuple[str, str] = ("", "")
         for run in runs:
             run_key = (run.get("created_at") or "", run["id"])
-            for index, out in enumerate(run.get("outputs") or []):
-                if after and (run_key > after[0] or (run_key == after[0] and index <= after[1])):
-                    continue
+            outputs = run.get("outputs") or []
+            if after and run_key > after[0]:
+                continue
+            if after and run_key == after[0]:
+                outputs = _unlisted(outputs, after[1])
+            for out in outputs:
                 if len(items) == limit:
-                    last = items[-1]
-                    return {"items": [i["item"] for i in items], "next_cursor": _make_cursor(last["key"], last["index"])}
-                items.append({"key": run_key, "index": index, "item": {
-                    "src": "hda", "id": out["id"], "name": out.get("name"), "format": out.get("format"), "state": "ok",
-                    "thread_id": run["thread_id"], "run_id": run["id"], "created_at": run.get("created_at")}})
-        return {"items": [i["item"] for i in items], "next_cursor": None}
+                    return {"items": items, "next_cursor": _make_cursor(last_key, items[-1]["id"])}
+                last_key = run_key
+                items.append({"src": "hda", "id": out["id"], "name": out.get("name"), "format": out.get("format"),
+                              "state": "ok", "thread_id": run["thread_id"], "run_id": run["id"],
+                              "created_at": run.get("created_at")})
+        return {"items": items, "next_cursor": None}
+
+    async def _fresh_or_stored(self, run: Dict[str, Any]) -> Dict[str, Any]:
+        """The run as fresh as Galaxy, or as last stored if Galaxy can't be read for it, so one run can't fail a
+        listing. Galaxy rejecting the user's key (401) is not about one run and still fails it."""
+        stored = public_run(run)
+        try:
+            return await self._fresh(run)
+        except GalaxyRunsError as e:
+            if e.status_code == 401:
+                raise
+            log.warning("Run %s not refreshed, listing its stored outputs: %s", run.get("id"), e)
+        except Exception as e:
+            log.warning("Run %s not refreshed, listing its stored outputs: %r", run.get("id"), e)
+        return stored
 
     async def _fresh(self, run: Dict[str, Any]) -> Dict[str, Any]:
         """Ask Galaxy about a run that hasn't ended. Several readers within 5 s share one answer."""
@@ -607,6 +647,7 @@ class GalaxyRuns:
             snapshot = {"status": st.CANCELLED, "galaxy_state": "deleted", "progress": run.get("progress"),
                         "outputs": run.get("outputs") or [], "error": {"step": None, "message": REMOVED}}
         snapshot["status"] = st.no_going_back(run.get("status"), snapshot["status"])
+        snapshot["outputs"] = _first_seen_order(run.get("outputs") or [], snapshot["outputs"])
         changed = any(run.get(k) != snapshot.get(k) for k in ("status", "galaxy_state", "progress", "outputs", "error"))
         run.update(snapshot)
         if changed:

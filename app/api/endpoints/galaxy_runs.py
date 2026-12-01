@@ -17,8 +17,8 @@ from app.context import current_api_key
 from app.galaxy import GalaxyClient
 from app.persistence import MongoStore
 from app.api.schemas.galaxy_runs import (
-    Dataset, Description, DescribeRequest, ImportedDataset, ImportRequest, Link, LinkRequest, GalaxyFileList, Problem, Run,
-    RunList, RunRequest, SearchList, ThreadFiles, Validation, ValidateRequest,
+    Dataset, Description, DescribeRequest, ImportedDataset, ImportRequest, Link, LinkRequest, GalaxyFileList, Problem,
+    Run, RunList, RunRequest, SearchList, ThreadFiles, Validation, ValidateRequest,
 )
 from app.galaxy_runs import datasets
 from app.galaxy_runs.service import GalaxyRuns, GalaxyRunsError
