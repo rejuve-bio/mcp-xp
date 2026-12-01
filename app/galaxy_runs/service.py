@@ -45,6 +45,8 @@ FORMAT_PLACEHOLDERS = {"data", "auto"}
 GENERIC_INPUT_LABELS = {"Input Dataset", "Input Dataset Collection", "Input Parameter"}
 FILE_STEPS = {"data_input", "data_collection_input"}
 WORKFLOW_INPUT_STEPS = FILE_STEPS | {"parameter_input"}
+# The thread ids the file service accepts on a listed item; one it can't accept would make it reject the page.
+FILE_SERVICE_THREAD_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
 PUBLIC_RUN_FIELDS = ("id", "thread_id", "proposal_id", "client_request_id", "target", "status", "galaxy_state",
                      "progress", "history_id", "outputs", "error", "created_at", "updated_at")
 
@@ -566,13 +568,17 @@ class GalaxyRuns:
         items = await asyncio.gather(*(self._fresh(r) for r in runs))
         return {"items": list(items), "next_cursor": None}
 
-    async def list_outputs(self, cursor: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
+    async def list_files(self, cursor: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
         """The outputs of every run of the user, across threads: newest run first, a run's outputs in order.
 
-        The cursor names the last output given, so runs started between pages don't repeat or skip any.
+        Items take the file service's shape (`src` "hda", `state` "ok"). Runs whose thread id the file service
+        can't accept are left out. The cursor names the last output given, so runs started between pages don't
+        repeat or skip any.
         """
         after = _read_cursor(cursor) if cursor else None
-        runs = await asyncio.gather(*(self._fresh(r) for r in await self.store.list_user_runs(self.username)))
+        runs = [r for r in await self.store.list_user_runs(self.username)
+                if FILE_SERVICE_THREAD_ID.fullmatch(r.get("thread_id") or "")]
+        runs = await asyncio.gather(*(self._fresh(r) for r in runs))
         runs = sorted(runs, key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
         items: List[Dict[str, Any]] = []
         for run in runs:
@@ -584,7 +590,7 @@ class GalaxyRuns:
                     last = items[-1]
                     return {"items": [i["item"] for i in items], "next_cursor": _make_cursor(last["key"], last["index"])}
                 items.append({"key": run_key, "index": index, "item": {
-                    "id": out["id"], "name": out.get("name"), "format": out.get("format"),
+                    "src": "hda", "id": out["id"], "name": out.get("name"), "format": out.get("format"), "state": "ok",
                     "thread_id": run["thread_id"], "run_id": run["id"], "created_at": run.get("created_at")}})
         return {"items": [i["item"] for i in items], "next_cursor": None}
 
