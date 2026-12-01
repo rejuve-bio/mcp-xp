@@ -17,8 +17,8 @@ from app.context import current_api_key
 from app.galaxy import GalaxyClient
 from app.persistence import MongoStore
 from app.api.schemas.galaxy_runs import (
-    Dataset, Description, DescribeRequest, ImportedDataset, ImportRequest, Link, LinkRequest, Problem, Run, RunList,
-    RunRequest, SearchList, ThreadFiles, Validation, ValidateRequest,
+    Dataset, Description, DescribeRequest, ImportedDataset, ImportRequest, Link, LinkRequest, OutputList, Problem, Run,
+    RunList, RunRequest, SearchList, ThreadFiles, Validation, ValidateRequest,
 )
 from app.galaxy_runs import datasets
 from app.galaxy_runs.service import GalaxyRuns, GalaxyRunsError
@@ -127,6 +127,17 @@ async def start_run(body: RunRequest, response: Response, svc: GalaxyRuns = Depe
 async def list_runs(thread_id: str = Query(..., min_length=1, max_length=256), svc: GalaxyRuns = Depends(galaxy_runs)):
     try:
         return await svc.list_runs(thread_id)
+    except GalaxyRunsError as e:
+        raise _http(e)
+
+
+@router.get("/outputs", summary="Outputs of every run of the user, across threads, newest run first",
+            response_model=OutputList, responses=_errors(400))
+async def list_outputs(cursor: Optional[str] = Query(None, min_length=1, max_length=512),
+                       limit: int = Query(50, ge=1, le=200), svc: GalaxyRuns = Depends(galaxy_runs)):
+    """Only outputs Galaxy has finished; uploads and imports aren't listed. A run that hasn't ended is read again."""
+    try:
+        return await svc.list_outputs(cursor, limit)
     except GalaxyRunsError as e:
         raise _http(e)
 

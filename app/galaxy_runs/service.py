@@ -5,6 +5,8 @@ a run that has ended is answered from Mongo, since it never changes again.
 """
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import re
@@ -65,6 +67,21 @@ _Group = Tuple[str, Dict[str, Any], Callable[[str], Optional[str]]]  # path pref
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _make_cursor(run_key: Tuple[str, str], index: int) -> str:
+    raw = json.dumps([run_key[0], run_key[1], index]).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _read_cursor(cursor: str) -> Tuple[Tuple[str, str], int]:
+    try:
+        created_at, run_id, index = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if not (isinstance(created_at, str) and isinstance(run_id, str) and isinstance(index, int)):
+            raise ValueError
+    except (ValueError, TypeError, binascii.Error):
+        raise GalaxyRunsError(400, "Unknown cursor")
+    return (created_at, run_id), index
 
 
 def public_run(run: Dict[str, Any]) -> Dict[str, Any]:
@@ -548,6 +565,28 @@ class GalaxyRuns:
         runs = await self.store.list_runs(self.username, thread_id)
         items = await asyncio.gather(*(self._fresh(r) for r in runs))
         return {"items": list(items), "next_cursor": None}
+
+    async def list_outputs(self, cursor: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
+        """The outputs of every run of the user, across threads: newest run first, a run's outputs in order.
+
+        The cursor names the last output given, so runs started between pages don't repeat or skip any.
+        """
+        after = _read_cursor(cursor) if cursor else None
+        runs = await asyncio.gather(*(self._fresh(r) for r in await self.store.list_user_runs(self.username)))
+        runs = sorted(runs, key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
+        items: List[Dict[str, Any]] = []
+        for run in runs:
+            run_key = (run.get("created_at") or "", run["id"])
+            for index, out in enumerate(run.get("outputs") or []):
+                if after and (run_key > after[0] or (run_key == after[0] and index <= after[1])):
+                    continue
+                if len(items) == limit:
+                    last = items[-1]
+                    return {"items": [i["item"] for i in items], "next_cursor": _make_cursor(last["key"], last["index"])}
+                items.append({"key": run_key, "index": index, "item": {
+                    "id": out["id"], "name": out.get("name"), "format": out.get("format"),
+                    "thread_id": run["thread_id"], "run_id": run["id"], "created_at": run.get("created_at")}})
+        return {"items": [i["item"] for i in items], "next_cursor": None}
 
     async def _fresh(self, run: Dict[str, Any]) -> Dict[str, Any]:
         """Ask Galaxy about a run that hasn't ended. Several readers within 5 s share one answer."""

@@ -576,6 +576,30 @@ class MongoStore:
         except errors.PyMongoError as exc:
             self.log.error(f"Failed to delete fields {fields} from {collection_name}:{key} - {exc}")
 
+    async def find_by_key_prefix(self, collection_name: str, key_prefix: str, limit: int = 5000) -> List[dict]:
+        """Return `[{key, value}, ...]` for documents whose `key` starts with `{key_prefix}:`."""
+
+        if not isinstance(key_prefix, str) or not key_prefix.strip():
+            raise ValueError("key_prefix must be a non-empty string.")
+        await self._ensure_indexes(collection_name)
+        query = {"key": {"$regex": f"^{re.escape(key_prefix)}:"}}
+
+        @retry(
+            stop=stop_after_attempt(self._max_retries),
+            wait=wait_fixed(self._retry_delay_seconds),
+            retry=retry_if_exception_type(errors.PyMongoError),
+            reraise=True,
+        )
+        async def fetch():
+            cursor = self._db[collection_name].find(query, {"_id": 0, "key": 1, "value": 1}).limit(limit)
+            return [doc async for doc in cursor]
+
+        try:
+            return await fetch()
+        except errors.PyMongoError as exc:
+            self.log.error(f"Failed to find keys by prefix in {collection_name} after retries.")
+            raise RuntimeError("Failed to find keys by prefix.") from exc
+
     async def find_by_value_field(
         self,
         collection_name: str,

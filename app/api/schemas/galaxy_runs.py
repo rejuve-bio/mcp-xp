@@ -209,6 +209,24 @@ class RunList(BaseModel):
     next_cursor: Optional[str] = None
 
 
+class Output(BaseModel):
+    id: str = Field(..., description="Dataset id; download it with /v1/datasets/{id}/download")
+    name: Optional[str] = None
+    format: Optional[str] = None
+    thread_id: str
+    run_id: str
+    created_at: str = Field(..., description="When the run that made it started")
+
+
+class OutputList(BaseModel):
+    items: List[Output]
+    next_cursor: Optional[str] = Field(None, description="Pass as cursor for the next page; null on the last page")
+
+    model_config = ConfigDict(json_schema_extra={"example": {"items": [{
+        "id": "d2a6e7f1b0c94a58", "name": "fastp report (HTML)", "format": "html", "thread_id": THREAD,
+        "run_id": "run_31", "created_at": "2026-10-09T10:14:00Z"}], "next_cursor": None}})
+
+
 class Link(BaseModel):
     url: str
     kind: Literal["tool_form", "rerun", "workflow_landing"]
