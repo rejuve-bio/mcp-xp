@@ -169,6 +169,9 @@ class MemoryStore:
         runs = [dict(r) for (owner, _), r in self.runs.items() if owner == u and r["thread_id"] == t]
         return sorted(runs, key=lambda r: r["created_at"], reverse=True)
 
+    async def list_user_runs(self, u):
+        return [dict(r) for (owner, _), r in self.runs.items() if owner == u]
+
     async def claim_request(self, u, c, r):
         if (u, c) in self.requests:
             return False
@@ -523,6 +526,66 @@ def test_invalid_body_is_400_and_a_repeat_is_200():
     assert client.get("/v1/galaxy/runs/run_missing").status_code == 404
     listed = client.get("/v1/galaxy/runs", params={"thread_id": "t1"}).json()
     assert [r["id"] for r in listed["items"]] == [first.json()["id"]] and listed["next_cursor"] is None
+
+
+# ---------------------------------------------------------------- outputs across threads
+
+def _ended_run(run_id, thread_id, created_at, outputs):
+    return {"id": run_id, "thread_id": thread_id, "proposal_id": "p", "client_request_id": run_id,
+            "target": {"type": "tool", "id": "cat1", "version": "1", "name": "Concatenate"},
+            "status": "completed", "galaxy_state": "ok", "history_id": "hist1", "error": None,
+            "outputs": [{"id": o, "name": f"{o}.txt", "format": "txt"} for o in outputs],
+            "created_at": created_at, "updated_at": created_at}
+
+
+def _store_with_runs():
+    store = MemoryStore()
+    for owner, run in [("alice", _ended_run("run_a", "t1", "2026-11-01T10:00:00Z", ["d1", "d2"])),
+                       ("alice", _ended_run("run_b", "t2", "2026-11-02T10:00:00Z", ["d3"])),
+                       ("bob", _ended_run("run_c", "t1", "2026-11-03T10:00:00Z", ["d9"]))]:
+        store.runs[(owner, run["id"])] = run
+    return store
+
+
+async def test_outputs_of_every_thread_newest_run_first_and_only_the_callers():
+    listed = await _service(_fake_gi(), _store_with_runs()).list_outputs()
+    assert listed["next_cursor"] is None
+    assert [(o["id"], o["thread_id"], o["run_id"]) for o in listed["items"]] == [
+        ("d3", "t2", "run_b"), ("d1", "t1", "run_a"), ("d2", "t1", "run_a")]
+    assert listed["items"][0] == {"id": "d3", "name": "d3.txt", "format": "txt", "thread_id": "t2",
+                                  "run_id": "run_b", "created_at": "2026-11-02T10:00:00Z"}
+
+
+async def test_no_runs_no_outputs():
+    assert await _service(_fake_gi()).list_outputs() == {"items": [], "next_cursor": None}
+
+
+async def test_pages_return_every_output_once_even_when_a_run_starts_between_pages():
+    store = _store_with_runs()
+    svc = _service(_fake_gi(), store)
+    first = await svc.list_outputs(limit=2)
+    assert [o["id"] for o in first["items"]] == ["d3", "d1"] and first["next_cursor"]
+    store.runs[("alice", "run_new")] = _ended_run("run_new", "t3", "2026-11-04T10:00:00Z", ["d7"])
+    second = await svc.list_outputs(cursor=first["next_cursor"], limit=2)
+    assert [o["id"] for o in second["items"]] == ["d2"] and second["next_cursor"] is None
+
+
+async def test_a_run_still_going_lists_the_outputs_galaxy_has_finished():
+    svc = _service(_fake_gi())
+    run, _ = await svc.start_run("t1", "prop_8", "req-1", TARGET, INPUTS, {})
+    listed = await svc.list_outputs()
+    assert [(o["id"], o["run_id"]) for o in listed["items"]] == [("o1", run["id"])]  # j2 is still running
+
+
+def test_outputs_route_pages_and_refuses_a_bad_cursor_or_limit():
+    client = _client(_service(_fake_gi(), _store_with_runs()))
+    page = client.get("/v1/galaxy/outputs", params={"limit": 2})
+    assert page.status_code == 200 and [o["id"] for o in page.json()["items"]] == ["d3", "d1"]
+    rest = client.get("/v1/galaxy/outputs", params={"cursor": page.json()["next_cursor"]}).json()
+    assert [o["id"] for o in rest["items"]] == ["d2"] and rest["next_cursor"] is None
+    assert client.get("/v1/galaxy/outputs", params={"cursor": "not-a-cursor"}).status_code == 400
+    assert client.get("/v1/galaxy/outputs", params={"limit": 0}).status_code == 400
+    assert client.get("/v1/galaxy/outputs", params={"limit": 201}).status_code == 400
 
 
 # ---------------------------------------------------------------- 401/403 and file readiness

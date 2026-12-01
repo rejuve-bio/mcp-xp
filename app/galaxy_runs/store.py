@@ -47,6 +47,10 @@ class RunStore:
         runs = [d["value"] for d in docs]
         return sorted(runs, key=lambda r: r.get("created_at", ""), reverse=True)
 
+    async def list_user_runs(self, username: str) -> List[Dict[str, Any]]:
+        """Every run of the user, in no particular order."""
+        return [d["value"] for d in await self.mongo.find_by_key_prefix(RUNS, username)]
+
     # ---- run requests (retries) ----
 
     async def claim_request(self, username: str, client_request_id: str, run_id: str) -> bool:
