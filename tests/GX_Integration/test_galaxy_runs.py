@@ -1393,6 +1393,20 @@ async def test_describe_has_no_rule_the_tests_dont_show(model, tests):
     assert described["rules"] == []
 
 
+async def test_a_single_test_is_not_enough_to_learn_a_rule():
+    one_test = [FILTLONG_TESTS[2]]  # sets an optional threshold
+    gi = _filtlong_gi(tests=one_test)
+    svc = _service(gi)
+    assert (await svc.describe("t1", FILTLONG_TARGET))["rules"] == []
+    run, _ = await svc.start_run("t1", "prop_1", "req-1", FILTLONG_TARGET, FILTLONG_INPUTS, {})
+    assert run["status"] == "queued" and gi.make_post_request.call_count == 1
+
+    from app.galaxy_runs import service
+    service._RULES.clear()  # a fresh process, with no rules remembered for this version
+    two_tests = _service(_filtlong_gi(tests=one_test + [FILTLONG_TESTS[0]]))
+    assert (await two_tests.describe("t1", FILTLONG_TARGET))["rules"] == [THRESHOLDS_RULE]
+
+
 async def test_a_branch_group_needs_one_only_where_its_tests_chose_that_branch():
     mode = {"type": "conditional", "name": "mode",
             "test_param": {"type": "select", "name": "kind", "label": "Mode", "value": "auto",
@@ -1401,7 +1415,9 @@ async def test_a_branch_group_needs_one_only_where_its_tests_chose_that_branch()
                       {"value": "manual", "inputs": [_opt("low", "Low"), _opt("high", "High")]}]}
     model = _filtlong_model(extra=[{"type": "section", "name": "limits", "title": "Limits", "inputs": [mode]}])
     tests = FILTLONG_TESTS + [{"inputs": {"output_thresholds|min_length": "1", "limits|mode|kind": ["manual"],
-                                          "limits|mode|high": "9"}}]
+                                          "limits|mode|high": "9"}},
+                              {"inputs": {"output_thresholds|min_length": "2", "limits|mode|kind": ["manual"],
+                                          "limits|mode|low": "1"}}]
     svc = _service(_filtlong_gi(model, tests))
     described = await svc.describe("t1", FILTLONG_TARGET)
     assert {"needs_one_of": ["limits|mode|low", "limits|mode|high"], "label": "Limits",
@@ -1410,6 +1426,12 @@ async def test_a_branch_group_needs_one_only_where_its_tests_chose_that_branch()
     assert (await svc.validate("t1", FILTLONG_TARGET, valid, {}))["valid"] is True
     manual = await svc.validate("t1", FILTLONG_TARGET, {**valid, "limits|mode|kind": "manual"}, {})
     assert manual["errors"] == {"limits|mode": "Set at least one of: Low, High"}
+
+    # only one test chose that branch: not enough to learn its rule
+    from app.galaxy_runs import service
+    service._RULES.clear()
+    one_chose = await _service(_filtlong_gi(model, tests[:-1])).describe("t1", FILTLONG_TARGET)
+    assert one_chose["rules"] == [THRESHOLDS_RULE]
 
 
 async def test_validate_errors_on_an_empty_group_and_passes_once_one_is_set():
@@ -1420,6 +1442,19 @@ async def test_validate_errors_on_an_empty_group_and_passes_once_one_is_set():
     assert blank["errors"] == NEEDS_A_THRESHOLD
     one = await svc.validate("t1", FILTLONG_TARGET, {**FILTLONG_INPUTS, "output_thresholds|min_length": 1000}, {})
     assert one == {"valid": True, "errors": {}}
+
+
+async def test_a_setting_sent_as_null_falls_back_to_its_default_like_one_left_out():
+    with_default = [*THRESHOLD_INPUTS[:2], {**THRESHOLD_INPUTS[2], "value": "1000"}, THRESHOLD_INPUTS[3]]
+    gi = _filtlong_gi(_filtlong_model(with_default))
+    svc = _service(gi)
+    assert (await svc.describe("t1", FILTLONG_TARGET))["rules"] == [THRESHOLDS_RULE]
+    left_out = await svc.validate("t1", FILTLONG_TARGET, FILTLONG_INPUTS, {})
+    every_setting = {**FILTLONG_INPUTS, **{p: None for p in THRESHOLDS}}  # how the assistant sends a card
+    sent_null = await svc.validate("t1", FILTLONG_TARGET, every_setting, {})
+    assert left_out == sent_null == {"valid": True, "errors": {}}
+    run, _ = await svc.start_run("t1", "prop_1", "req-1", FILTLONG_TARGET, every_setting, {})
+    assert run["status"] == "queued" and gi.make_post_request.call_count == 1
 
 
 async def test_validate_adds_the_rule_alongside_galaxys_own_errors():
@@ -1495,6 +1530,25 @@ async def test_tests_are_read_once_per_tool_version():
     gi.tools.build.return_value = {**_filtlong_model(), "version": "0.2.1"}
     await svc.describe("t1", {**FILTLONG_TARGET, "version": "0.2.1"})
     assert len(_test_data_reads(gi)) == 2
+
+
+async def test_a_full_rules_memory_forgets_only_the_oldest_tool_version(monkeypatch):
+    from app.galaxy_runs import service
+    monkeypatch.setattr(service, "RULES_KEPT", 2)
+    gi = _filtlong_gi()
+    gi.tools.build.side_effect = lambda tool_id, tool_version=None, **kw: {**_filtlong_model(), "version": tool_version}
+    svc = _service(gi)
+
+    async def describe(version):
+        await svc.describe("t1", {**FILTLONG_TARGET, "version": version})
+
+    for version in ("1", "2", "3"):
+        await describe(version)
+    assert len(_test_data_reads(gi)) == 3
+    await describe("2")  # still remembered
+    assert len(_test_data_reads(gi)) == 3
+    await describe("1")  # the oldest, forgotten
+    assert len(_test_data_reads(gi)) == 4
 
 
 async def test_rules_are_shared_through_redis_across_processes():

@@ -74,13 +74,14 @@ _Group = Tuple[str, Dict[str, Any], Callable[[str], Optional[str]]]  # path pref
 
 
 # "Set at least one of" rules per tool version, kept in-process as well as in Redis.
+# Insertion-ordered: when full, the oldest entry is forgotten.
 _RULES: Dict[str, List[Dict[str, Any]]] = {}
 RULES_KEPT = 1024
 
 
 def _remember_rules(key: str, rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    if len(_RULES) >= RULES_KEPT:
-        _RULES.clear()
+    while key not in _RULES and _RULES and len(_RULES) >= RULES_KEPT:
+        del _RULES[next(iter(_RULES))]
     _RULES[key] = rules
     return rules
 

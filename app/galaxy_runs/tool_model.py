@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 FILE_TYPES = {"data", "data_collection"}
+RULE_MIN_TESTS = 2  # a rule learnt from one test could block runs that would work
 SKIP_TYPES = {"hidden", "hidden_data", "baseurl", "upload_dataset"}
 _REPEAT_INDEX = re.compile(r"_\d+\|")
 
@@ -34,7 +35,8 @@ def needs_one_of(model: Dict[str, Any], tests: List[Dict[str, Any]]) -> List[Dic
 
     A group is the inputs sharing one section and path prefix (a conditional's branch is its own group).
     It qualifies when every input in it is optional and not a file, and every test that applies to it
-    (for a branch: every test that chose that branch) sets one of them to a non-empty value.
+    (for a branch: every test that chose that branch) sets one of them to a non-empty value, and at least
+    RULE_MIN_TESTS tests apply to it.
     Only the rule is learnt; test values are never used.
     Returns [{"needs_one_of": [paths], "label": section title, "when"?: {selector path: value}}].
     """
@@ -58,7 +60,7 @@ def needs_one_of(model: Dict[str, Any], tests: List[Dict[str, Any]]) -> List[Dic
         when = members[0].get("when") or {}
         applies = [t for t in tested
                    if all(_is_choice(_one(t.get(p, defaults.get(p))), v) for p, v in when.items())]
-        if applies and all(any(set_value(t.get(m["path"])) for m in members) for t in applies):
+        if len(applies) >= RULE_MIN_TESTS and all(any(set_value(t.get(m["path"])) for m in members) for t in applies):
             rule: Dict[str, Any] = {"needs_one_of": [m["path"] for m in members], "label": section}
             if when:
                 rule["when"] = dict(when)
@@ -67,16 +69,23 @@ def needs_one_of(model: Dict[str, Any], tests: List[Dict[str, Any]]) -> List[Dic
 
 
 def unmet_rules(model: Dict[str, Any], rules: List[Dict[str, Any]], inputs: Dict[str, Any]) -> Dict[str, str]:
-    """{section path prefix: "Set at least one of: <labels>"} for each rule the inputs leave empty."""
+    """{section path prefix: "Set at least one of: <labels>"} for each rule the inputs leave empty.
+
+    An input sent as null counts as left out: both fall back to Galaxy's default.
+    """
     entries = {e["path"]: e for e in _walk(model.get("inputs", []), prefix="", section=None, when=None)}
+
+    def given(path: str) -> Any:
+        value = inputs.get(path)
+        return (entries.get(path) or {}).get("default") if value is None else value
+
     errors: Dict[str, str] = {}
     for rule in rules:
         when = rule.get("when") or {}
-        chosen = {p: inputs.get(p, (entries.get(p) or {}).get("default")) for p in when}
-        if not all(_is_choice(_one(chosen[p]), v) for p, v in when.items()):
+        if not all(_is_choice(_one(given(p)), v) for p, v in when.items()):
             continue
         paths = rule["needs_one_of"]
-        if any(set_value(inputs.get(p, (entries.get(p) or {}).get("default"))) for p in paths):
+        if any(set_value(given(p)) for p in paths):
             continue
         key = paths[0].rsplit("|", 1)[0]
         labels = [(entries.get(p) or {}).get("label") or p.rsplit("|", 1)[-1] for p in paths]
