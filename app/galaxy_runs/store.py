@@ -33,6 +33,12 @@ class RunStore:
         record = await self.mongo.get(HISTORIES, key)
         return record["history_id"]
 
+    async def list_thread_histories(self, username: str) -> Dict[str, str]:
+        """thread id -> history id, for every thread of the user that has a history."""
+        docs = await self.mongo.find_by_key_prefix(HISTORIES, username)
+        return {d["key"][len(username) + 1:]: d["value"]["history_id"] for d in docs
+                if (d.get("value") or {}).get("history_id")}
+
     # ---- runs ----
 
     async def get_run(self, username: str, run_id: str) -> Optional[Dict[str, Any]]:
@@ -45,6 +51,10 @@ class RunStore:
         docs = await self.mongo.find_by_value_field(RUNS, "thread_id", thread_id, key_prefix=username)
         runs = [d["value"] for d in docs]
         return sorted(runs, key=lambda r: r.get("created_at", ""), reverse=True)
+
+    async def list_user_runs(self, username: str) -> List[Dict[str, Any]]:
+        """Every run of the user, in no particular order."""
+        return [d["value"] for d in await self.mongo.find_by_key_prefix(RUNS, username)]
 
     # ---- run requests (retries) ----
 
