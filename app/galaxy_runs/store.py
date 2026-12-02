@@ -34,6 +34,12 @@ class RunStore:
         record = await self.mongo.get(HISTORIES, key)
         return record["history_id"]
 
+    async def list_thread_histories(self, username: str) -> Dict[str, str]:
+        """thread id -> history id, for every thread of the user that has a history."""
+        docs = await self.mongo.find_by_key_prefix(HISTORIES, username)
+        return {d["key"][len(username) + 1:]: d["value"]["history_id"] for d in docs
+                if (d.get("value") or {}).get("history_id")}
+
     # ---- runs ----
 
     async def get_run(self, username: str, run_id: str) -> Optional[Dict[str, Any]]:

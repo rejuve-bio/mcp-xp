@@ -210,15 +210,18 @@ class RunList(BaseModel):
 
 
 class GalaxyFile(BaseModel):
-    """One finished run output, in the item shape the file service checks."""
-    src: Literal["hda"] = Field("hda", description="Always a dataset; collection outputs aren't listed")
-    id: str = Field(..., description="Dataset id; download it with /v1/datasets/{id}/download")
+    """A dataset or collection in one of the user's thread histories, in the item shape the file service checks."""
+    src: Literal["hda", "hdca"] = Field(..., description="hda for a dataset, hdca for a collection")
+    id: str = Field(..., description="Dataset or collection id; download a dataset with /v1/datasets/{id}/download")
     name: Optional[str] = None
-    format: Optional[str] = None
-    state: Literal["ok"] = Field("ok", description="Always ok: an output is listed only once Galaxy has finished it")
-    thread_id: str = Field(..., description="The thread whose run made it (letters, digits, - and _, 1-256 chars)")
-    run_id: str = Field(..., description="The run that made it")
-    created_at: str = Field(..., description="When the run that made it started")
+    hid: Optional[int] = Field(None, description="Its number in the thread's history")
+    state: Optional[str] = Field(None, description="Galaxy's state (ok, queued, running, error, ...)")
+    format: Optional[str] = Field(None, description="Datasets: Galaxy's extension, \"auto\" while Galaxy is still detecting it")
+    genome_build: Optional[str] = Field(None, description="Datasets: the genome build, null when not set")
+    collection_type: Optional[str] = Field(None, description="Collections: list, paired, list:paired, ...")
+    thread_id: str = Field(..., description="The thread whose history holds it (letters, digits, - and _, 1-256 chars)")
+    run_id: Optional[str] = Field(None, description="The run that made it; null for uploads, imports and anything else")
+    created_at: Optional[str] = Field(None, description="When Galaxy made it")
 
 
 class GalaxyFileList(BaseModel):
@@ -226,8 +229,9 @@ class GalaxyFileList(BaseModel):
     next_cursor: Optional[str] = Field(None, description="Pass as cursor for the next page; null on the last page")
 
     model_config = ConfigDict(json_schema_extra={"example": {"items": [{
-        "src": "hda", "id": "d2a6e7f1b0c94a58", "name": "fastp report (HTML)", "format": "html", "state": "ok",
-        "thread_id": THREAD, "run_id": "run_31", "created_at": "2026-10-09T10:14:00Z"}], "next_cursor": None}})
+        "src": "hda", "id": "d2a6e7f1b0c94a58", "name": "fastp report (HTML)", "hid": 4, "state": "ok", "format": "html",
+        "genome_build": None, "thread_id": THREAD, "run_id": "run_31", "created_at": "2026-10-09T10:14:00.512338"}],
+        "next_cursor": None}})
 
 
 class Link(BaseModel):
