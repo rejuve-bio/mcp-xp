@@ -12,6 +12,7 @@ HISTORIES = CollectionNames.GALAXY_THREAD_HISTORIES.value
 RUNS = CollectionNames.GALAXY_RUNS.value
 REQUESTS = CollectionNames.GALAXY_RUN_REQUESTS.value
 IMPORTS = CollectionNames.GALAXY_DATASET_IMPORTS.value
+INSTALLS = CollectionNames.GALAXY_TOOL_INSTALLS.value
 
 
 class RunStore:
@@ -33,6 +34,12 @@ class RunStore:
         record = await self.mongo.get(HISTORIES, key)
         return record["history_id"]
 
+    async def list_thread_histories(self, username: str) -> Dict[str, str]:
+        """thread id -> history id, for every thread of the user that has a history."""
+        docs = await self.mongo.find_by_key_prefix(HISTORIES, username)
+        return {d["key"][len(username) + 1:]: d["value"]["history_id"] for d in docs
+                if (d.get("value") or {}).get("history_id")}
+
     # ---- runs ----
 
     async def get_run(self, username: str, run_id: str) -> Optional[Dict[str, Any]]:
@@ -45,6 +52,10 @@ class RunStore:
         docs = await self.mongo.find_by_value_field(RUNS, "thread_id", thread_id, key_prefix=username)
         runs = [d["value"] for d in docs]
         return sorted(runs, key=lambda r: r.get("created_at", ""), reverse=True)
+
+    async def list_user_runs(self, username: str) -> List[Dict[str, Any]]:
+        """Every run of the user, in no particular order."""
+        return [d["value"] for d in await self.mongo.find_by_key_prefix(RUNS, username)]
 
     # ---- run requests (retries) ----
 
@@ -74,3 +85,35 @@ class RunStore:
     async def release_import(self, username: str, client_request_id: str) -> None:
         """Forget an import that made nothing, so a retry can make it."""
         await self.mongo.delete(IMPORTS, f"{username}:{client_request_id}")
+
+    # ---- ToolShed installs: server-wide, so keyed by install id and repository revision, not by user ----
+
+    async def get_install(self, install_id: str) -> Optional[Dict[str, Any]]:
+        return await self.mongo.get(INSTALLS, f"install:{install_id}")
+
+    async def save_install(self, install: Dict[str, Any]) -> None:
+        await self.mongo.set(INSTALLS, f"install:{install['id']}", install)
+
+    async def delete_install(self, install_id: str) -> None:
+        await self.mongo.delete(INSTALLS, f"install:{install_id}")
+
+    async def claim_install_revision(self, key: str, install_id: str) -> bool:
+        """Only one install per repository revision runs at a time; this is its lock."""
+        return await self.mongo.set_if_absent(INSTALLS, f"revision:{key}", {"install_id": install_id})
+
+    async def get_install_revision(self, key: str) -> Optional[str]:
+        record = await self.mongo.get(INSTALLS, f"revision:{key}")
+        return record.get("install_id") if record else None
+
+    async def release_install_revision(self, key: str, install_id: str) -> None:
+        """Let a new install of the revision start, unless another one already holds it."""
+        if await self.get_install_revision(key) == install_id:
+            await self.mongo.delete(INSTALLS, f"revision:{key}")
+
+    async def claim_install_request(self, username: str, client_request_id: str, install_id: str) -> bool:
+        return await self.mongo.set_if_absent(INSTALLS, f"request:{username}:{client_request_id}",
+                                              {"install_id": install_id})
+
+    async def get_install_request(self, username: str, client_request_id: str) -> Optional[str]:
+        record = await self.mongo.get(INSTALLS, f"request:{username}:{client_request_id}")
+        return record.get("install_id") if record else None

@@ -209,6 +209,31 @@ class RunList(BaseModel):
     next_cursor: Optional[str] = None
 
 
+class GalaxyFile(BaseModel):
+    """A dataset or collection in one of the user's thread histories, in the item shape the file service checks."""
+    src: Literal["hda", "hdca"] = Field(..., description="hda for a dataset, hdca for a collection")
+    id: str = Field(..., description="Dataset or collection id; download a dataset with /v1/datasets/{id}/download")
+    name: Optional[str] = None
+    hid: Optional[int] = Field(None, description="Its number in the thread's history")
+    state: Optional[str] = Field(None, description="Galaxy's state (ok, queued, running, error, ...)")
+    format: Optional[str] = Field(None, description="Datasets: Galaxy's extension, \"auto\" while Galaxy is still detecting it")
+    genome_build: Optional[str] = Field(None, description="Datasets: the genome build, null when not set")
+    collection_type: Optional[str] = Field(None, description="Collections: list, paired, list:paired, ...")
+    thread_id: str = Field(..., description="The thread whose history holds it (letters, digits, - and _, 1-256 chars)")
+    run_id: Optional[str] = Field(None, description="The run that made it; null for uploads, imports and anything else")
+    created_at: Optional[str] = Field(None, description="When Galaxy made it")
+
+
+class GalaxyFileList(BaseModel):
+    items: List[GalaxyFile]
+    next_cursor: Optional[str] = Field(None, description="Pass as cursor for the next page; null on the last page")
+
+    model_config = ConfigDict(json_schema_extra={"example": {"items": [{
+        "src": "hda", "id": "d2a6e7f1b0c94a58", "name": "fastp report (HTML)", "hid": 4, "state": "ok", "format": "html",
+        "genome_build": None, "thread_id": THREAD, "run_id": "run_31", "created_at": "2026-10-09T10:14:00.512338"}],
+        "next_cursor": None}})
+
+
 class Link(BaseModel):
     url: str
     kind: Literal["tool_form", "rerun", "workflow_landing"]
@@ -257,3 +282,65 @@ class Dataset(BaseModel):
     model_config = ConfigDict(json_schema_extra={"example": {
         "id": "f2db41e1fa331b3e", "name": "reads_R1.fastq.gz", "format": "fastqsanger.gz", "size": 1288490188,
         "state": "queued", "history_id": "1cd8e2f6b131e891", "created_at": "2026-10-09T10:02:00Z"}})
+
+
+# ---------------------------------------------------------------- ToolShed search (tools not yet installed)
+
+class ToolShedRepository(BaseModel):
+    owner: str
+    name: str
+    description: str
+    changeset_revision: Optional[str] = Field(..., description="Latest installable revision; null when none is")
+    tool_ids: List[str] = Field(..., description="Full ToolShed ids of that revision's tools")
+    installed: bool = Field(..., description="The latest installable revision (changeset_revision) is installed "
+                                             "on this Galaxy, so tool_ids can be run")
+    installed_revision: Optional[str] = Field(..., description="The newest revision installed on this Galaxy, maybe "
+                                                               "older than changeset_revision; null when none is")
+
+
+class ToolShedSearchList(BaseModel):
+    items: List[ToolShedRepository]
+
+    model_config = ConfigDict(json_schema_extra={"example": {"items": [{
+        "owner": "iuc", "name": "fastp", "description": "Fast all-in-one preprocessing for FASTQ files",
+        "changeset_revision": "bca43867b6f4", "tool_ids": ["toolshed.g2.bx.psu.edu/repos/iuc/fastp/fastp/1.4.0+galaxy1"],
+        "installed": False, "installed_revision": "4990e6f1348f"}]}})
+
+
+# ---------------------------------------------------------------- ToolShed installs
+
+class InstallRequest(BaseModel):
+    owner: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-]+$")
+    name: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-]+$")
+    changeset_revision: Optional[str] = Field(None, pattern=r"^[0-9a-f]{12,40}$",
+                                              description="Defaults to the newest installable revision")
+    client_request_id: str = Field(..., min_length=1, max_length=128, description="Same id on a retry returns the stored install")
+    tool_shed: str = Field("toolshed.g2.bx.psu.edu", max_length=256, description="Only the main ToolShed is accepted")
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "owner": "iuc", "name": "fastp", "changeset_revision": "e6bf0b6e0ad4",
+        "client_request_id": "b7e1c9d2-3f4a-4b5c-8d6e-7f8091a2b3c4"}})
+
+
+class InstalledTool(BaseModel):
+    id: str
+    version: Optional[str] = None
+
+
+class Install(BaseModel):
+    id: str
+    tool_shed: str
+    owner: str
+    name: str
+    changeset_revision: str
+    status: Literal["installing", "installed", "failed"]
+    tools: List[InstalledTool] = Field(..., description="Once installed: ready for /describe and /runs")
+    error: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "id": "install_3f9a1c2b7d4e", "tool_shed": "toolshed.g2.bx.psu.edu", "owner": "iuc", "name": "fastp",
+        "changeset_revision": "e6bf0b6e0ad4", "status": "installed",
+        "tools": [{"id": FASTP, "version": "1.3.7+galaxy0"}], "error": None,
+        "created_at": "2026-10-09T10:02:00Z", "updated_at": "2026-10-09T10:09:30Z"}})
