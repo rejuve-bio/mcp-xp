@@ -21,8 +21,8 @@ from bioblend import ConnectionError as GalaxyConnectionError
 from app.galaxy import GalaxyClient
 from app.galaxy_runs import links, status as st
 from app.galaxy_runs.store import RunStore
-from app.galaxy_runs.tool_model import (FILE_TYPES, describe_inputs, input_types, needs_one_of, shape_inputs, type_of,
-                                        unmet_rules)
+from app.galaxy_runs.tool_model import (FILE_TYPES, describe_inputs, input_types, needs_one_of, rule_message,
+                                        rules_failed, shape_inputs, type_of)
 
 log = logging.getLogger("GalaxyRuns")
 
@@ -195,7 +195,7 @@ class GalaxyRuns:
         tool_id, version = model.get("id"), model.get("version")
         if not tool_id:
             return []
-        key = f"galaxy_runs:rules:{tool_id}:{version}"
+        key = f"galaxy_runs:rules:v2:{tool_id}:{version}"
         if key in _RULES:
             return _RULES[key]
         if self.cache:
@@ -256,12 +256,15 @@ class GalaxyRuns:
             # message about it would describe another user's dataset.
             errors, _ = await self._file_problems(target, inputs, {}, history_id, model=model, ready=True)
             usable = {p: v for p, v in inputs.items() if p not in errors}
-            unmet = unmet_rules(model, await self._rules(model), inputs)
+            failed = rules_failed(model, await self._rules(model), inputs)
             model = await self._tool_model(target, history_id, inputs=shape_inputs(usable, input_types(model)))
+            enforced = {r["id"]: rule_message(r) for r in failed if r["enforced"]}
             for path, message in {**_flatten_errors(model.get("errors") or {}),
-                                  **_missing_required_files(model, inputs), **unmet}.items():
+                                  **_missing_required_files(model, inputs), **enforced}.items():
                 errors.setdefault(path, message)
-            return {"valid": not errors, "errors": errors}
+            return {"valid": not errors, "errors": errors,
+                    "warnings": {r["id"]: rule_message(r) for r in failed if not r["enforced"]},
+                    "rules_failed": failed}
         errors, workflow = await self._file_problems(target, inputs, parameters, history_id, ready=True)
         for path, message in _label_clashes(workflow).items():
             errors.setdefault(path, message)
@@ -549,9 +552,12 @@ class GalaxyRuns:
             history_id = await self.thread_history(thread_id)
             model = await self._refuse_others_files(target, inputs, parameters, history_id)
             if target["type"] == "tool":
-                unmet = unmet_rules(model, await self._rules(model), inputs)
-                if unmet:
-                    raise GalaxyRunsError(422, unmet)
+                failed = rules_failed(model, await self._rules(model), inputs)
+                enforced = {r["id"]: rule_message(r) for r in failed if r["enforced"]}
+                if enforced:
+                    raise GalaxyRunsError(422, enforced)
+                for r in failed:
+                    log.info("Starting %s with a rule its tests suggest left empty (%s)", target["id"], r["label"])
                 started = await self._start_tool(target, history_id, inputs, model)
             else:
                 started = await self._start_workflow(target, history_id, inputs, parameters, model)

@@ -120,14 +120,17 @@ class InputDescription(BaseModel):
 
 
 class Rule(BaseModel):
-    needs_one_of: List[str] = Field(..., description="Input paths of which at least one must be set before a run")
-    label: str = Field(..., description="The section Galaxy groups them under, to name the question")
+    id: str = Field(..., description="The rule's first input path; validate's errors and warnings are keyed by it")
+    needs_one_of: List[str] = Field(..., description="Input paths of which at least one should be set before a run")
+    label: str = Field(..., description="The settings' labels, to name them in a question")
     when: Optional[Dict[str, Any]] = Field(None, description="Applies only when these choices are made")
+    tests: int = Field(..., description="How many of the tool's tests back the rule")
+    enforced: bool = Field(..., description="Backed by 2+ tests and naming 2+ settings: an empty rule fails "
+                                            "validate and a run with it is refused with 422. Otherwise only a warning")
 
-    model_config = ConfigDict(json_schema_extra={"example": {  # filtlong 0.3.1+galaxy0
-        "needs_one_of": ["output_thresholds|target_bases", "output_thresholds|keep_percent",
-                         "output_thresholds|min_length", "output_thresholds|max_length"],
-        "label": "Output thresholds"}})
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "id": "limits|min_length", "needs_one_of": ["limits|min_length", "limits|max_length", "changes|trim"],
+        "label": "Minimum length, Maximum length, Trim ends", "tests": 3, "enforced": True}})
 
 
 class Description(BaseModel):
@@ -136,8 +139,8 @@ class Description(BaseModel):
     all_count: int = Field(..., description="Every setting the tool or workflow has")
     rules: Optional[List[Rule]] = Field(None, description=(
         "Tools only. Groups of optional settings the tool's own tests show it needs at least one of "
-        "(Galaxy's form marks each optional). Their inputs are kept in the trimmed description. Validate "
-        "reports an empty group, keyed by its section path, and a run with one is refused with 422."))
+        "(Galaxy's form marks each optional), anywhere in the form. Their inputs are kept in the trimmed "
+        "description. Validate lists the empty ones in rules_failed; an empty enforced rule is refused with 422."))
 
     model_config = ConfigDict(json_schema_extra={"example": {
         "target": {"type": "tool", "id": FASTP, "version": "1.3.7+galaxy0", "name": "fastp"},
@@ -154,6 +157,12 @@ class Description(BaseModel):
 class Validation(BaseModel):
     valid: bool
     errors: Dict[str, str] = Field(..., description="Per input path; includes 'Still uploading' for files not ready yet")
+    warnings: Dict[str, str] = Field(default_factory=dict, description=(
+        "Always empty for workflows. Rules a tool's tests suggest but too weakly to enforce, keyed by rule id; the run may fail "
+        "in Galaxy but is not refused"))
+    rules_failed: List[Rule] = Field(default_factory=list, description=(
+        "Always empty for workflows. Every rule the inputs leave empty, enforced or not, in describe's rules "
+        "shape; use it rather than parsing error keys"))
 
     model_config = ConfigDict(json_schema_extra={"example": {"valid": False, "errors": {"single_paired|in2": "Still uploading"}}})
 
