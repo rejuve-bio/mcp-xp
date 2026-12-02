@@ -1280,3 +1280,249 @@ async def test_links_are_redacted_inside_lists_and_when_url_encoded(caplog):
     with pytest.raises(GalaxyRunsError):
         await _service(gi).import_dataset("t1", LINK, "sample.tsv", True, "d_1", None, None)
     assert "SECRETTOKEN123" not in caplog.text
+
+
+# ---------------------------------------------------------------- "set at least one of" rules from a tool's tests
+
+FILTLONG = "toolshed.g2.bx.psu.edu/repos/iuc/filtlong/filtlong/0.3.1+galaxy0"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process():
+    """Each test is a freshly started mcp-xp, with nothing remembered about any tool's tests."""
+    from app.galaxy_runs import service
+    service._RULES.clear()
+    yield
+    service._RULES.clear()
+
+
+def _opt(name, label, kind="integer"):
+    return {"type": kind, "name": name, "label": label, "optional": True, "value": None}
+
+
+THRESHOLD_INPUTS = [
+    _opt("target_bases", "Total bases", "text"),
+    _opt("keep_percent", "Percent of reads to keep", "float"),
+    _opt("min_length", "Minimum length"),
+    _opt("max_length", "Maximum length"),
+]
+
+
+def _filtlong_model(thresholds=THRESHOLD_INPUTS, extra=()):
+    return {
+        "id": FILTLONG, "version": "0.3.1+galaxy0", "name": "Filtlong", "errors": {},
+        "inputs": [
+            _data("input_file", "Input FASTQ"),
+            {"type": "section", "name": "output_thresholds", "title": "Output thresholds", "inputs": list(thresholds)},
+            {"type": "section", "name": "read_manipulation", "title": "Read manipulation", "inputs": [
+                _opt("trim", "Trim", "boolean"),
+                _opt("split", "Split", "text"),
+            ]},
+            *extra,
+        ],
+    }
+
+
+# Shaped like Galaxy's GET /api/tools/{id}/test_data for filtlong 0.3.1+galaxy0.
+FILTLONG_TESTS = [
+    {"inputs": {"input_file": [{"src": "hda", "id": "x"}], "output_thresholds|target_bases": "500mb",
+                "output_thresholds|keep_percent": ["50"], "output_thresholds|min_length": "1000"}},
+    {"inputs": {"input_file": [{"src": "hda", "id": "x"}], "output_thresholds|keep_percent": ["90"],
+                "read_manipulation|trim": [True], "read_manipulation|split": "500"}},
+    {"inputs": {"input_file": [{"src": "hda", "id": "x"}], "output_thresholds|max_length": "5000"}},
+]
+THRESHOLDS = ["output_thresholds|target_bases", "output_thresholds|keep_percent",
+              "output_thresholds|min_length", "output_thresholds|max_length"]
+THRESHOLDS_RULE = {"needs_one_of": THRESHOLDS, "label": "Output thresholds"}
+NEEDS_A_THRESHOLD = {"output_thresholds": "Set at least one of: Total bases, Percent of reads to keep, "
+                                          "Minimum length, Maximum length"}
+FILTLONG_TARGET = {"type": "tool", "id": FILTLONG, "version": "0.3.1+galaxy0"}
+FILTLONG_INPUTS = {"input_file": {"src": "hda", "id": "f2db"}}
+
+
+class _Response:
+    def __init__(self, body, status_code=200):
+        self.body, self.status_code = body, status_code
+
+    def json(self):
+        return self.body
+
+
+def _filtlong_gi(model=None, tests=FILTLONG_TESTS):
+    gi = _fake_gi()
+    gi.tools.build.return_value = model or _filtlong_model()
+
+    def get(url, **kwargs):
+        if url.endswith("/test_data"):
+            if isinstance(tests, Exception):
+                raise tests
+            return _Response(tests)
+        return _Response([], 404)
+    gi.make_get_request.side_effect = get
+    return gi
+
+
+def _test_data_reads(gi):
+    return [c for c in gi.make_get_request.call_args_list if c.args[0].endswith("/test_data")]
+
+
+async def test_describe_names_a_group_every_test_sets():
+    svc = _service(_filtlong_gi())
+    described = await svc.describe("t1", FILTLONG_TARGET)
+    assert described["rules"] == [THRESHOLDS_RULE]
+    # the group's inputs stay in the trimmed description, so the assistant can fill them
+    assert [e["path"] for e in described["inputs"] if e["path"].startswith("output_thresholds|")] == THRESHOLDS
+    assert not any(e["path"].startswith("read_manipulation|") for e in described["inputs"])
+    full = await svc.describe("t1", FILTLONG_TARGET, full=True)
+    assert full["rules"] == [THRESHOLDS_RULE]
+
+
+@pytest.mark.parametrize("model,tests", [
+    # one test leaves the thresholds empty (an empty list and false count as empty)
+    (None, FILTLONG_TESTS + [{"inputs": {"input_file": [{"src": "hda", "id": "x"}],
+                                         "output_thresholds|keep_percent": [], "output_thresholds|min_length": [False]}}]),
+    # a required input in the group
+    (_filtlong_model([*THRESHOLD_INPUTS[:3], {**THRESHOLD_INPUTS[3], "optional": False}]), FILTLONG_TESTS),
+    # a file input in the group
+    (_filtlong_model([*THRESHOLD_INPUTS, _data("reference", "Reference", optional=True)]), FILTLONG_TESTS),
+    # no tests
+    (None, []),
+])
+async def test_describe_has_no_rule_the_tests_dont_show(model, tests):
+    described = await _service(_filtlong_gi(model, tests)).describe("t1", FILTLONG_TARGET)
+    assert described["rules"] == []
+
+
+async def test_a_branch_group_needs_one_only_where_its_tests_chose_that_branch():
+    mode = {"type": "conditional", "name": "mode",
+            "test_param": {"type": "select", "name": "kind", "label": "Mode", "value": "auto",
+                           "options": [["Auto", "auto", True], ["Manual", "manual", False]]},
+            "cases": [{"value": "auto", "inputs": []},
+                      {"value": "manual", "inputs": [_opt("low", "Low"), _opt("high", "High")]}]}
+    model = _filtlong_model(extra=[{"type": "section", "name": "limits", "title": "Limits", "inputs": [mode]}])
+    tests = FILTLONG_TESTS + [{"inputs": {"output_thresholds|min_length": "1", "limits|mode|kind": ["manual"],
+                                          "limits|mode|high": "9"}}]
+    svc = _service(_filtlong_gi(model, tests))
+    described = await svc.describe("t1", FILTLONG_TARGET)
+    assert {"needs_one_of": ["limits|mode|low", "limits|mode|high"], "label": "Limits",
+            "when": {"limits|mode|kind": "manual"}} in described["rules"]
+    valid = {**FILTLONG_INPUTS, "output_thresholds|min_length": 1000}
+    assert (await svc.validate("t1", FILTLONG_TARGET, valid, {}))["valid"] is True
+    manual = await svc.validate("t1", FILTLONG_TARGET, {**valid, "limits|mode|kind": "manual"}, {})
+    assert manual["errors"] == {"limits|mode": "Set at least one of: Low, High"}
+
+
+async def test_validate_errors_on_an_empty_group_and_passes_once_one_is_set():
+    svc = _service(_filtlong_gi())
+    empty = await svc.validate("t1", FILTLONG_TARGET, FILTLONG_INPUTS, {})
+    assert empty == {"valid": False, "errors": NEEDS_A_THRESHOLD}
+    blank = await svc.validate("t1", FILTLONG_TARGET, {**FILTLONG_INPUTS, "output_thresholds|min_length": ""}, {})
+    assert blank["errors"] == NEEDS_A_THRESHOLD
+    one = await svc.validate("t1", FILTLONG_TARGET, {**FILTLONG_INPUTS, "output_thresholds|min_length": 1000}, {})
+    assert one == {"valid": True, "errors": {}}
+
+
+async def test_validate_adds_the_rule_alongside_galaxys_own_errors():
+    model = {**_filtlong_model(), "errors": {"read_manipulation": {"split": "Not a valid size"}}}
+    result = await _service(_filtlong_gi(model)).validate("t1", FILTLONG_TARGET, FILTLONG_INPUTS, {})
+    assert result["errors"] == {"read_manipulation|split": "Not a valid size", **NEEDS_A_THRESHOLD}
+
+
+async def test_a_run_with_an_empty_group_is_422_and_starts_nothing_and_a_fixed_retry_starts():
+    gi = _filtlong_gi()
+    svc = _service(gi)
+    with pytest.raises(GalaxyRunsError) as e:
+        await svc.start_run("t1", "prop_1", "req-1", FILTLONG_TARGET, FILTLONG_INPUTS, {})
+    assert e.value.status_code == 422 and e.value.detail == NEEDS_A_THRESHOLD
+    assert gi.make_post_request.call_count == 0
+
+    fixed = {**FILTLONG_INPUTS, "output_thresholds|max_length": 5000}
+    run, repeat = await svc.start_run("t1", "prop_1", "req-1", FILTLONG_TARGET, fixed, {})
+    assert repeat is False and run["status"] == "queued"
+    payload = gi.make_post_request.call_args.kwargs["payload"]
+    assert {p: v for p, v in payload["inputs"].items() if p.startswith("output_thresholds|")} == {
+        "output_thresholds|max_length": 5000}
+
+
+async def test_test_values_are_never_filled_in():
+    gi = _filtlong_gi()
+    svc = _service(gi)
+    full = await svc.describe("t1", FILTLONG_TARGET, full=True)
+    assert all(e.get("default") in (None, "") for e in full["inputs"] if e["path"].startswith(("output_", "read_")))
+    await svc.start_run("t1", "prop_1", "req-1", FILTLONG_TARGET, {**FILTLONG_INPUTS, "output_thresholds|min_length": 1}, {})
+    sent = gi.make_post_request.call_args.kwargs["payload"]["inputs"]
+    assert set(sent) == {"input_file", "output_thresholds|min_length"}
+
+
+@pytest.mark.parametrize("failure", [
+    RuntimeError("read timed out"),
+    GalaxyConnectionError("boom", body="{}", status_code=500),
+    _Response({"err_msg": "no"}, 500),
+])
+async def test_a_failing_test_data_read_leaves_everything_as_today(failure, caplog):
+    gi = _filtlong_gi(tests=failure if isinstance(failure, Exception) else None)
+    if not isinstance(failure, Exception):
+        gi.make_get_request.side_effect = lambda url, **kw: failure
+    svc = _service(gi)
+    assert (await svc.describe("t1", FILTLONG_TARGET))["rules"] == []
+    assert await svc.validate("t1", FILTLONG_TARGET, FILTLONG_INPUTS, {}) == {"valid": True, "errors": {}}
+    run, _ = await svc.start_run("t1", "prop_1", "req-1", FILTLONG_TARGET, FILTLONG_INPUTS, {})
+    assert run["status"] == "queued"
+    assert "no rules" in caplog.text
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.data = {}
+
+    async def get(self, key):
+        return self.data.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.data[key] = value
+
+
+async def test_tests_are_read_once_per_tool_version():
+    gi = _filtlong_gi()
+    svc = _service(gi)
+    for _ in range(3):
+        await svc.describe("t1", FILTLONG_TARGET)
+    await svc.validate("t1", FILTLONG_TARGET, FILTLONG_INPUTS, {})
+    assert len(_test_data_reads(gi)) == 1
+    assert _test_data_reads(gi)[0].kwargs["params"] == {"tool_version": "0.3.1+galaxy0"}
+
+    # Another version is read on its own.
+    gi.tools.build.return_value = {**_filtlong_model(), "version": "0.2.1"}
+    await svc.describe("t1", {**FILTLONG_TARGET, "version": "0.2.1"})
+    assert len(_test_data_reads(gi)) == 2
+
+
+async def test_rules_are_shared_through_redis_across_processes():
+    from app.galaxy_runs import service
+    redis = _FakeRedis()
+    first = _filtlong_gi()
+    client = SimpleNamespace(gi_client=first, galaxy_url="https://galaxy.example.org", user_api_key="k")
+    await GalaxyRuns(client, "alice", MemoryStore(), cache=redis).describe("t1", FILTLONG_TARGET)
+    service._RULES.clear()  # another mcp-xp process
+    second = _filtlong_gi()
+    client = SimpleNamespace(gi_client=second, galaxy_url="https://galaxy.example.org", user_api_key="k")
+    described = await GalaxyRuns(client, "alice", MemoryStore(), cache=redis).describe("t1", FILTLONG_TARGET)
+    assert described["rules"] == [THRESHOLDS_RULE]
+    assert len(_test_data_reads(second)) == 0
+
+
+def test_rule_routes_describe_validate_and_refuse_a_run():
+    gi = _filtlong_gi()
+    client = _client(_service(gi))
+    described = client.post("/v1/galaxy/describe", json={"thread_id": "t1", "target": FILTLONG_TARGET})
+    assert described.status_code == 200 and described.json()["rules"] == [THRESHOLDS_RULE]
+    validated = client.post("/v1/galaxy/validate", json={"thread_id": "t1", "target": FILTLONG_TARGET,
+                                                         "inputs": FILTLONG_INPUTS})
+    assert validated.json() == {"valid": False, "errors": NEEDS_A_THRESHOLD}
+    body = {"thread_id": "t1", "proposal_id": "prop_1", "client_request_id": "req-1", "target": FILTLONG_TARGET,
+            "inputs": FILTLONG_INPUTS}
+    refused = client.post("/v1/galaxy/runs", json=body)
+    assert refused.status_code == 422 and refused.json()["detail"] == NEEDS_A_THRESHOLD
+    assert gi.make_post_request.call_count == 0
+    started = client.post("/v1/galaxy/runs", json={**body, "inputs": {**FILTLONG_INPUTS, "output_thresholds|min_length": 1}})
+    assert started.status_code == 202

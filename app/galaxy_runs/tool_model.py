@@ -5,25 +5,107 @@ Paths are Galaxy's run format: names in the input tree joined with '|', repeat b
 """
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 FILE_TYPES = {"data", "data_collection"}
 SKIP_TYPES = {"hidden", "hidden_data", "baseurl", "upload_dataset"}
 _REPEAT_INDEX = re.compile(r"_\d+\|")
 
 
-def describe_inputs(model: Dict[str, Any], full: bool = False) -> Dict[str, Any]:
+def describe_inputs(model: Dict[str, Any], full: bool = False, keep: Iterable[str] = ()) -> Dict[str, Any]:
     """Flatten a tool model into {"inputs": [...], "all_count": n}.
 
-    Trimmed (the default) keeps required inputs, every conditional's choice, and file inputs.
-    full=True keeps every setting, with the section it sits in, for the card's details panel.
+    Trimmed (the default) keeps required inputs, every conditional's choice, file inputs, and the paths
+    in keep. full=True keeps every setting, with the section it sits in, for the card's details panel.
     Inputs that apply in some branches of a conditional only carry "when".
     """
     everything = _walk(model.get("inputs", []), prefix="", section=None, when=None)
     all_count = sum(1 for e in everything if e["type"] != "repeat")
     if full:
         return {"inputs": everything, "all_count": all_count}
-    return {"inputs": [e for e in everything if _keep_trimmed(e)], "all_count": all_count}
+    kept = set(keep)
+    return {"inputs": [e for e in everything if e["path"] in kept or _keep_trimmed(e)], "all_count": all_count}
+
+
+# ------------------------------------------------------------------ "set at least one of" rules
+
+def needs_one_of(model: Dict[str, Any], tests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Groups of optional settings the tool's tests show it needs at least one of.
+
+    A group is the inputs sharing one section and path prefix (a conditional's branch is its own group).
+    It qualifies when every input in it is optional and not a file, and every test that applies to it
+    (for a branch: every test that chose that branch) sets one of them to a non-empty value.
+    Only the rule is learnt; test values are never used.
+    Returns [{"needs_one_of": [paths], "label": section title, "when"?: {selector path: value}}].
+    """
+    tested = [t.get("inputs") or {} for t in tests if isinstance(t, dict) and isinstance(t.get("inputs"), dict)]
+    if not tested:
+        return []
+    entries = _walk(model.get("inputs", []), prefix="", section=None, when=None)
+    repeats = [e["path"] for e in entries if e["type"] == "repeat"]
+    defaults = {e["path"]: e.get("default") for e in entries if e.get("selector")}
+    groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    for e in entries:
+        if not e.get("section") or e.get("selector") or e["type"] == "repeat" or _in_repeat(e["path"], repeats):
+            continue
+        prefix = e["path"].rsplit("|", 1)[0] if "|" in e["path"] else ""
+        when = repr(sorted((e.get("when") or {}).items()))
+        groups.setdefault((prefix, e["section"], when), []).append(e)
+    rules = []
+    for (_, section, _), members in groups.items():
+        if any(not m.get("optional") or m["type"] in FILE_TYPES for m in members):
+            continue
+        when = members[0].get("when") or {}
+        applies = [t for t in tested
+                   if all(_is_choice(_one(t.get(p, defaults.get(p))), v) for p, v in when.items())]
+        if applies and all(any(set_value(t.get(m["path"])) for m in members) for t in applies):
+            rule: Dict[str, Any] = {"needs_one_of": [m["path"] for m in members], "label": section}
+            if when:
+                rule["when"] = dict(when)
+            rules.append(rule)
+    return rules
+
+
+def unmet_rules(model: Dict[str, Any], rules: List[Dict[str, Any]], inputs: Dict[str, Any]) -> Dict[str, str]:
+    """{section path prefix: "Set at least one of: <labels>"} for each rule the inputs leave empty."""
+    entries = {e["path"]: e for e in _walk(model.get("inputs", []), prefix="", section=None, when=None)}
+    errors: Dict[str, str] = {}
+    for rule in rules:
+        when = rule.get("when") or {}
+        chosen = {p: inputs.get(p, (entries.get(p) or {}).get("default")) for p in when}
+        if not all(_is_choice(_one(chosen[p]), v) for p, v in when.items()):
+            continue
+        paths = rule["needs_one_of"]
+        if any(set_value(inputs.get(p, (entries.get(p) or {}).get("default"))) for p in paths):
+            continue
+        key = paths[0].rsplit("|", 1)[0]
+        labels = [(entries.get(p) or {}).get("label") or p.rsplit("|", 1)[-1] for p in paths]
+        errors[key] = "Set at least one of: " + ", ".join(labels)
+    return errors
+
+
+def set_value(value: Any) -> bool:
+    """Not null, "", an empty list or false. A list counts by its contents."""
+    if isinstance(value, (list, tuple)):
+        return any(set_value(v) for v in value)
+    if value is None or value is False or value == {}:
+        return False
+    if isinstance(value, str):
+        return value.strip() not in ("", "false", "False", "None")
+    return True
+
+
+def _one(value: Any) -> Any:
+    return value[0] if isinstance(value, (list, tuple)) and len(value) == 1 else value
+
+
+def _is_choice(value: Any, expected: Any) -> bool:
+    expected_values = expected if isinstance(expected, list) else [expected]
+    return str(value) in {str(v) for v in expected_values}
+
+
+def _in_repeat(path: str, repeats: List[str]) -> bool:
+    return any(re.match(re.escape(r) + r"_\d+\|", path) for r in repeats)
 
 
 def input_types(model: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:

@@ -119,10 +119,25 @@ class InputDescription(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class Rule(BaseModel):
+    needs_one_of: List[str] = Field(..., description="Input paths of which at least one must be set before a run")
+    label: str = Field(..., description="The section Galaxy groups them under, to name the question")
+    when: Optional[Dict[str, Any]] = Field(None, description="Applies only when these choices are made")
+
+    model_config = ConfigDict(json_schema_extra={"example": {  # filtlong 0.3.1+galaxy0
+        "needs_one_of": ["output_thresholds|target_bases", "output_thresholds|keep_percent",
+                         "output_thresholds|min_length", "output_thresholds|max_length"],
+        "label": "Output thresholds"}})
+
+
 class Description(BaseModel):
     target: TargetOut
     inputs: List[InputDescription]
     all_count: int = Field(..., description="Every setting the tool or workflow has")
+    rules: Optional[List[Rule]] = Field(None, description=(
+        "Tools only. Groups of optional settings the tool's own tests show it needs at least one of "
+        "(Galaxy's form marks each optional). Their inputs are kept in the trimmed description. Validate "
+        "reports an empty group, keyed by its section path, and a run with one is refused with 422."))
 
     model_config = ConfigDict(json_schema_extra={"example": {
         "target": {"type": "tool", "id": FASTP, "version": "1.3.7+galaxy0", "name": "fastp"},
@@ -133,7 +148,7 @@ class Description(BaseModel):
              "matches": [{"src": "hda", "id": "f2db41e1fa331b3e", "name": "reads_R1.fastq.gz", "hid": 1}]},
             {"path": "single_paired|in2", "label": "Input 2", "type": "data", "formats": ["fastqsanger", "fastqsanger.gz"],
              "when": {"single_paired|single_paired_selector": "paired"}}],
-        "all_count": 41}})
+        "all_count": 41, "rules": []}})
 
 
 class Validation(BaseModel):

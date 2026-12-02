@@ -21,11 +21,15 @@ from bioblend import ConnectionError as GalaxyConnectionError
 from app.galaxy import GalaxyClient
 from app.galaxy_runs import links, status as st
 from app.galaxy_runs.store import RunStore
-from app.galaxy_runs.tool_model import FILE_TYPES, describe_inputs, input_types, shape_inputs, type_of
+from app.galaxy_runs.tool_model import (FILE_TYPES, describe_inputs, input_types, needs_one_of, shape_inputs, type_of,
+                                        unmet_rules)
 
 log = logging.getLogger("GalaxyRuns")
 
 CACHE_SECONDS = 5
+# A tool version's tests never change; its rules are kept a week, read with this timeout.
+RULES_CACHE_SECONDS = 7 * 24 * 3600
+TEST_DATA_SECONDS = 10
 # An import still unfinished after this long was abandoned (e.g. mcp-xp restarted mid-call); a retry takes it over.
 IMPORT_STALE_SECONDS = 120
 STDERR_LINES = 20
@@ -67,6 +71,18 @@ class _NotInGalaxy(Exception):
 
 
 _Group = Tuple[str, Dict[str, Any], Callable[[str], Optional[str]]]  # path prefix, values, path -> input type
+
+
+# "Set at least one of" rules per tool version, kept in-process as well as in Redis.
+_RULES: Dict[str, List[Dict[str, Any]]] = {}
+RULES_KEPT = 1024
+
+
+def _remember_rules(key: str, rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if len(_RULES) >= RULES_KEPT:
+        _RULES.clear()
+    _RULES[key] = rules
+    return rules
 
 
 def _now() -> str:
@@ -170,6 +186,43 @@ class GalaxyRuns:
         except _NotInGalaxy:
             raise GalaxyRunsError(400, f"Unknown tool: {target['id']}")
 
+    async def _rules(self, model: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """The tool's "set at least one of" rules, learnt from its tests once per tool version.
+
+        Tests that can't be read give no rules (logged); that never fails the caller.
+        """
+        tool_id, version = model.get("id"), model.get("version")
+        if not tool_id:
+            return []
+        key = f"galaxy_runs:rules:{tool_id}:{version}"
+        if key in _RULES:
+            return _RULES[key]
+        if self.cache:
+            try:
+                raw = await self.cache.get(key)
+                if raw:
+                    return _remember_rules(key, json.loads(raw))
+            except Exception as e:
+                log.warning("Could not read cached rules for %s %s: %s", tool_id, version, e)
+        try:
+            response = await self._call(self.gi.make_get_request, self._url(f"tools/{tool_id}/test_data"),
+                                        params={"tool_version": version}, timeout=TEST_DATA_SECONDS)
+            if response.status_code != 200:
+                raise ValueError(f"Galaxy answered {response.status_code}")
+            tests = response.json()
+            if not isinstance(tests, list):
+                raise ValueError("Galaxy's test data is not a list")
+        except Exception as e:
+            log.warning("Could not read the tests of %s %s; no rules for it: %s", tool_id, version, e)
+            return []
+        rules = needs_one_of(model, tests)
+        if self.cache:
+            try:
+                await self.cache.set(key, json.dumps(rules), ex=RULES_CACHE_SECONDS)
+            except Exception as e:
+                log.warning("Could not cache rules for %s %s: %s", tool_id, version, e)
+        return _remember_rules(key, rules)
+
     async def _workflow(self, target: Dict[str, Any]) -> Dict[str, Any]:
         version = _int_or_none(target.get("version"))
         try:
@@ -181,10 +234,11 @@ class GalaxyRuns:
         history_id = await self.thread_history(thread_id)
         if target["type"] == "tool":
             model = await self._tool_model(target, history_id)
-            described = describe_inputs(model, full=full)
+            rules = await self._rules(model)
+            described = describe_inputs(model, full=full, keep=(p for r in rules for p in r["needs_one_of"]))
             return {"target": {"type": "tool", "id": model.get("id", target["id"]),
                                "version": model.get("version"), "name": model.get("name")},
-                    **described}
+                    **described, "rules": rules}
         workflow = await self._workflow(target)
         files = await self.thread_files(thread_id, galaxy_formats=True)
         entries = _workflow_inputs(workflow, files["items"])
@@ -201,9 +255,10 @@ class GalaxyRuns:
             # message about it would describe another user's dataset.
             errors, _ = await self._file_problems(target, inputs, {}, history_id, model=model, ready=True)
             usable = {p: v for p, v in inputs.items() if p not in errors}
+            unmet = unmet_rules(model, await self._rules(model), inputs)
             model = await self._tool_model(target, history_id, inputs=shape_inputs(usable, input_types(model)))
             for path, message in {**_flatten_errors(model.get("errors") or {}),
-                                  **_missing_required_files(model, inputs)}.items():
+                                  **_missing_required_files(model, inputs), **unmet}.items():
                 errors.setdefault(path, message)
             return {"valid": not errors, "errors": errors}
         errors, workflow = await self._file_problems(target, inputs, parameters, history_id, ready=True)
@@ -493,6 +548,9 @@ class GalaxyRuns:
             history_id = await self.thread_history(thread_id)
             model = await self._refuse_others_files(target, inputs, parameters, history_id)
             if target["type"] == "tool":
+                unmet = unmet_rules(model, await self._rules(model), inputs)
+                if unmet:
+                    raise GalaxyRunsError(422, unmet)
                 started = await self._start_tool(target, history_id, inputs, model)
             else:
                 started = await self._start_workflow(target, history_id, inputs, parameters, model)
