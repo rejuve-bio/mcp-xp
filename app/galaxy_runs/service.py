@@ -47,6 +47,8 @@ FILE_STEPS = {"data_input", "data_collection_input"}
 WORKFLOW_INPUT_STEPS = FILE_STEPS | {"parameter_input"}
 # The thread ids the file service accepts on a listed item; one it can't accept would make it reject the page.
 FILE_SERVICE_THREAD_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
+# Thread histories read from Galaxy at the same time when listing a user's files.
+HISTORY_READS_AT_ONCE = 8
 PUBLIC_RUN_FIELDS = ("id", "thread_id", "proposal_id", "client_request_id", "target", "status", "galaxy_state",
                      "progress", "history_id", "outputs", "error", "created_at", "updated_at")
 
@@ -71,19 +73,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _make_cursor(run_key: Tuple[str, str], dataset_id: str) -> str:
-    raw = json.dumps([run_key[0], run_key[1], dataset_id]).encode()
+def _make_cursor(created_at: str, item_id: str) -> str:
+    raw = json.dumps([created_at, item_id]).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def _read_cursor(cursor: str) -> Tuple[Tuple[str, str], str]:
+def _read_cursor(cursor: str) -> Tuple[str, str]:
     try:
-        created_at, run_id, dataset_id = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-        if not all(isinstance(v, str) for v in (created_at, run_id, dataset_id)):
+        created_at, item_id = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if not all(isinstance(v, str) for v in (created_at, item_id)):
             raise ValueError
     except (ValueError, TypeError, binascii.Error):
         raise GalaxyRunsError(400, "Unknown cursor")
-    return (created_at, run_id), dataset_id
+    return created_at, item_id
 
 
 def _first_seen_order(before: List[Dict[str, Any]], now: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -96,12 +98,6 @@ def _first_seen_order(before: List[Dict[str, Any]], now: List[Dict[str, Any]]) -
     kept = [now_by_id[o["id"]] for o in before if o.get("id") in now_by_id]
     kept_ids = {o["id"] for o in kept}
     return kept + [o for o in now if o["id"] not in kept_ids]
-
-
-def _unlisted(outputs: List[Dict[str, Any]], last_given: str) -> List[Dict[str, Any]]:
-    """The outputs after the one a cursor named; all of them if it is gone (a repeat is better than a skip)."""
-    ids = [o["id"] for o in outputs]
-    return outputs[ids.index(last_given) + 1:] if last_given in ids else outputs
 
 
 def public_run(run: Dict[str, Any]) -> Dict[str, Any]:
@@ -397,22 +393,12 @@ class GalaxyRuns:
         history_id = await self.thread_history(thread_id, create=False)
         if not history_id:
             return {"items": [], "next_cursor": None}
-        contents = await self._call(self.gi.histories.show_history, history_id, contents=True,
-                                    deleted=False, visible=True)
-        items = []
-        for c in sorted(contents, key=lambda c: c.get("hid") or 0):
-            collection = c.get("history_content_type") == "dataset_collection"
-            item = {"src": "hdca" if collection else "hda", "id": c["id"], "name": c.get("name"),
-                    "hid": c.get("hid"), "state": c.get("state") or c.get("populated_state")}
-            if collection:
-                item["collection_type"] = c.get("collection_type")
-            else:
-                detecting = item["state"] not in FILE_READY | FILE_FAILED and c.get("extension") in FORMAT_PLACEHOLDERS
-                item["format"] = "auto" if detecting and not galaxy_formats else c.get("extension")
-                build = c.get("genome_build")
-                item["genome_build"] = None if build in (None, "", "?") else build  # Galaxy writes "?" for unset
-            items.append(item)
+        contents = await self._history_contents(history_id)
+        items = [_content_item(c, galaxy_formats) for c in sorted(contents, key=lambda c: c.get("hid") or 0)]
         return {"items": items, "next_cursor": None}
+
+    async def _history_contents(self, history_id: str) -> List[Dict[str, Any]]:
+        return await self._call(self.gi.histories.show_history, history_id, contents=True, deleted=False, visible=True)
 
     # ------------------------------------------------------------------ import by link
 
@@ -545,10 +531,12 @@ class GalaxyRuns:
             raise GalaxyRunsError(422, response.get("errors") or "Galaxy started no job for these inputs.")
         outputs_meta = {o["id"]: {"id": o["id"], "name": o.get("name"), "format": o.get("file_ext")}
                         for o in response.get("outputs") or []}
+        collections = (response.get("output_collections") or []) + (response.get("implicit_collections") or [])
         return {
             "target": {"type": "tool", "id": payload["tool_id"], "version": model.get("version"), "name": model.get("name")},
             "job_ids": [j["id"] for j in jobs],
             "outputs_meta": outputs_meta,
+            "collection_ids": [c["id"] for c in collections if c.get("id")],
             "progress": {"jobs_done": 0, "jobs_total": len(jobs), "steps_done": 0, "steps_total": 1},
         }
 
@@ -587,38 +575,52 @@ class GalaxyRuns:
         return {"items": list(items), "next_cursor": None}
 
     async def list_files(self, cursor: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
-        """The outputs of every run of the user, across threads: newest run first, a run's outputs in order.
+        """Every dataset and collection in the user's thread histories, newest first, as threads/{id}/files
+        lists them, each with its `thread_id`, `created_at` (Galaxy's), and `run_id` when one of the user's
+        runs made it (else null). Uploads and imports are listed too; hidden and deleted items aren't.
 
-        Items take the file service's shape (`src` "hda", `state` "ok"). Runs whose thread id the file service
-        can't accept are left out. A run Galaxy can't be read for lists its stored outputs.
+        Threads whose id the file service can't accept are left out. A history Galaxy can't be read for is
+        left out of this listing (logged); Galaxy rejecting the user's key fails it (401). Runs still going
+        are read from Galaxy first, so outputs they just made name their run.
 
-        The cursor names the run and dataset id of the last output given: runs started between pages are not
-        listed (nothing repeats or is skipped), and a run's outputs keep the order they were first seen in, so one
-        still going adds new outputs after those already given. If the named output has left its run, the run is
-        listed again from its start.
+        The cursor names the (created_at, id) of the last item given: items made between pages are not
+        listed, and nothing repeats or is skipped.
         """
         after = _read_cursor(cursor) if cursor else None
-        runs = [r for r in await self.store.list_user_runs(self.username)
-                if FILE_SERVICE_THREAD_ID.fullmatch(r.get("thread_id") or "")]
-        runs = await asyncio.gather(*(self._fresh_or_stored(r) for r in runs))
-        runs = sorted(runs, key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
-        items: List[Dict[str, Any]] = []
-        last_key: Tuple[str, str] = ("", "")
-        for run in runs:
-            run_key = (run.get("created_at") or "", run["id"])
-            outputs = run.get("outputs") or []
-            if after and run_key > after[0]:
-                continue
-            if after and run_key == after[0]:
-                outputs = _unlisted(outputs, after[1])
-            for out in outputs:
-                if len(items) == limit:
-                    return {"items": items, "next_cursor": _make_cursor(last_key, items[-1]["id"])}
-                last_key = run_key
-                items.append({"src": "hda", "id": out["id"], "name": out.get("name"), "format": out.get("format"),
-                              "state": "ok", "thread_id": run["thread_id"], "run_id": run["id"],
-                              "created_at": run.get("created_at")})
-        return {"items": items, "next_cursor": None}
+        histories = {t: h for t, h in (await self.store.list_thread_histories(self.username)).items()
+                     if FILE_SERVICE_THREAD_ID.fullmatch(t)}
+        runs = await self.store.list_user_runs(self.username)
+        await asyncio.gather(*(self._fresh_or_stored(r) for r in runs))  # updates each run in place
+        made_by = _made_by(runs)
+        at_once = asyncio.Semaphore(HISTORY_READS_AT_ONCE)
+
+        async def read(thread_id: str, history_id: str) -> Tuple[str, List[Dict[str, Any]]]:
+            async with at_once:
+                return thread_id, await self._history_contents_or_none(thread_id, history_id)
+
+        items = []
+        for thread_id, contents in await asyncio.gather(*(read(t, h) for t, h in histories.items())):
+            for c in contents:
+                item = _content_item(c)
+                item.update(thread_id=thread_id, run_id=_run_of(c, item, made_by), created_at=c.get("create_time"))
+                items.append(item)
+        items.sort(key=_file_key, reverse=True)
+        if after:
+            items = [i for i in items if _file_key(i) < after]
+        page = items[:limit]
+        more = len(items) > limit
+        return {"items": page, "next_cursor": _make_cursor(*_file_key(page[-1])) if more else None}
+
+    async def _history_contents_or_none(self, thread_id: str, history_id: str) -> List[Dict[str, Any]]:
+        try:
+            return await self._history_contents(history_id)
+        except GalaxyRunsError as e:
+            if e.status_code == 401:
+                raise
+            log.warning("Thread %s history %s not read, its files not listed: %s", thread_id, history_id, e)
+        except Exception as e:
+            log.warning("Thread %s history %s not read, its files not listed: %r", thread_id, history_id, e)
+        return []
 
     async def _fresh_or_stored(self, run: Dict[str, Any]) -> Dict[str, Any]:
         """The run as fresh as Galaxy, or as last stored if Galaxy can't be read for it, so one run can't fail a
@@ -649,6 +651,7 @@ class GalaxyRuns:
         snapshot["status"] = st.no_going_back(run.get("status"), snapshot["status"])
         snapshot["outputs"] = _first_seen_order(run.get("outputs") or [], snapshot["outputs"])
         changed = any(run.get(k) != snapshot.get(k) for k in ("status", "galaxy_state", "progress", "outputs", "error"))
+        changed = changed or ("collection_ids" in snapshot and run.get("collection_ids") != snapshot["collection_ids"])
         run.update(snapshot)
         if changed:
             run["updated_at"] = _now()
@@ -709,12 +712,14 @@ class GalaxyRuns:
                                            "format": dataset.get("extension") or dataset.get("file_ext")}
             outputs.append(known)
 
+        collection_ids = [c["id"] for c in (invocation.get("output_collections") or {}).values() if c.get("id")]
+
         error = None
         if status == st.FAILED:
             error = await self._workflow_error(invocation)
         steps_total = run.get("steps_total") or len(steps)
         return {"status": status, "galaxy_state": galaxy_state, "outputs": outputs, "error": error,
-                "outputs_meta": meta,
+                "outputs_meta": meta, "collection_ids": collection_ids,
                 "progress": {"jobs_done": jobs_done, "jobs_total": jobs_total,
                              "steps_done": min(steps_done, steps_total), "steps_total": steps_total}}
 
@@ -814,6 +819,47 @@ class GalaxyRuns:
 
 
 # ---------------------------------------------------------------------- helpers
+
+def _content_item(c: Dict[str, Any], galaxy_formats: bool = False) -> Dict[str, Any]:
+    """A history content (dataset or collection) as the file listings give it."""
+    collection = c.get("history_content_type") == "dataset_collection"
+    item = {"src": "hdca" if collection else "hda", "id": c["id"], "name": c.get("name"),
+            "hid": c.get("hid"), "state": c.get("state") or c.get("populated_state")}
+    if collection:
+        item["collection_type"] = c.get("collection_type")
+    else:
+        detecting = item["state"] not in FILE_READY | FILE_FAILED and c.get("extension") in FORMAT_PLACEHOLDERS
+        item["format"] = "auto" if detecting and not galaxy_formats else c.get("extension")
+        build = c.get("genome_build")
+        item["genome_build"] = None if build in (None, "", "?") else build  # Galaxy writes "?" for unset
+    return item
+
+
+def _file_key(item: Dict[str, Any]) -> Tuple[str, str]:
+    return item.get("created_at") or "", item["id"]
+
+
+def _made_by(runs: List[Dict[str, Any]]) -> Dict[Tuple[str, str], str]:
+    """(kind, id) -> run id: the datasets, collections and jobs each run is known to have made."""
+    made: Dict[Tuple[str, str], str] = {}
+    for run in sorted(runs, key=lambda r: r.get("created_at") or ""):  # a later run claiming an id wins
+        for out in run.get("outputs") or []:
+            made[("hda", out["id"])] = run["id"]
+        for dataset_id in run.get("outputs_meta") or {}:
+            made[("hda", dataset_id)] = run["id"]
+        for collection_id in run.get("collection_ids") or []:
+            made[("hdca", collection_id)] = run["id"]
+        for job_id in run.get("job_ids") or []:
+            made[("job", job_id)] = run["id"]
+    return made
+
+
+def _run_of(content: Dict[str, Any], item: Dict[str, Any], made_by: Dict[Tuple[str, str], str]) -> Optional[str]:
+    run_id = made_by.get((item["src"], item["id"]))
+    if not run_id and item["src"] == "hdca" and content.get("job_source_type") == "Job":
+        run_id = made_by.get(("job", content.get("job_source_id")))
+    return run_id
+
 
 def _galaxy_message(e: GalaxyConnectionError) -> Any:
     body = getattr(e, "body", None)

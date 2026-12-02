@@ -170,6 +170,9 @@ class MemoryStore:
         runs = [dict(r) for (owner, _), r in self.runs.items() if owner == u and r["thread_id"] == t]
         return sorted(runs, key=lambda r: r["created_at"], reverse=True)
 
+    async def list_thread_histories(self, u):
+        return {t: h for (owner, t), h in self.histories.items() if owner == u}
+
     async def list_user_runs(self, u):
         return [dict(r) for (owner, _), r in self.runs.items() if owner == u]
 
@@ -531,122 +534,175 @@ def test_invalid_body_is_400_and_a_repeat_is_200():
 
 # ---------------------------------------------------------------- files across threads
 
-def _ended_run(run_id, thread_id, created_at, outputs):
+def _ended_run(run_id, thread_id, created_at, outputs, **extra):
     return {"id": run_id, "thread_id": thread_id, "proposal_id": "p", "client_request_id": run_id,
             "target": {"type": "tool", "id": "cat1", "version": "1", "name": "Concatenate"},
             "status": "completed", "galaxy_state": "ok", "history_id": "hist1", "error": None,
             "outputs": [{"id": o, "name": f"{o}.txt", "format": "txt"} for o in outputs],
-            "created_at": created_at, "updated_at": created_at}
+            "created_at": created_at, "updated_at": created_at, **extra}
 
 
-def _store_with_runs():
+def _ds(dataset_id, hid, created, state="ok", ext="txt"):
+    return {"id": dataset_id, "hid": hid, "name": f"{dataset_id}.{ext}", "history_content_type": "dataset",
+            "state": state, "extension": ext, "create_time": created}
+
+
+def _coll(collection_id, hid, created, **extra):
+    return {"id": collection_id, "hid": hid, "name": f"{collection_id} list", "history_content_type": "dataset_collection",
+            "collection_type": "list", "populated_state": "ok", "create_time": created, **extra}
+
+
+def _galaxy_with_histories(contents):
+    """A fake Galaxy whose show_history(contents=True) lists contents[history_id] (an exception is raised)."""
+    gi = _fake_gi()
+    previous = gi.histories.show_history.side_effect
+
+    def show(history_id, **kw):
+        if not kw.get("contents"):
+            return previous(history_id, **kw)
+        found = contents[history_id]
+        if isinstance(found, Exception):
+            raise found
+        return list(found)
+    gi.histories.show_history.side_effect = show
+    return gi
+
+
+def _alice_and_bob():
+    """alice: t1 (a run's output, an upload, a collection that run's job made) and t2 (another run's output).
+    bob has his own t1."""
     store = MemoryStore()
-    for owner, run in [("alice", _ended_run("run_a", "t1", "2026-11-01T10:00:00Z", ["d1", "d2"])),
-                       ("alice", _ended_run("run_b", "t2", "2026-11-02T10:00:00Z", ["d3"])),
-                       ("bob", _ended_run("run_c", "t1", "2026-11-03T10:00:00Z", ["d9"]))]:
-        store.runs[(owner, run["id"])] = run
-    return store
+    store.histories.update({("alice", "t1"): "hist1", ("alice", "t2"): "hist2", ("bob", "t1"): "hist-bob"})
+    store.runs[("alice", "run_a")] = _ended_run("run_a", "t1", "2026-11-01T10:00:00Z", ["d1"], job_ids=["j9"])
+    store.runs[("alice", "run_b")] = _ended_run("run_b", "t2", "2026-11-02T10:00:00Z", ["d3"])
+    contents = {
+        "hist1": [_ds("u1", 1, "2026-11-01T09:00:00.000001"), _ds("d1", 2, "2026-11-01T10:00:05.000001"),
+                  _coll("c1", 3, "2026-11-01T10:00:06.000001", job_source_type="Job", job_source_id="j9")],
+        "hist2": [_ds("d3", 1, "2026-11-02T10:00:05.000001")],
+        "hist-bob": [_ds("d9", 1, "2026-11-03T10:00:00.000001")],
+    }
+    return store, contents
 
 
-async def test_outputs_of_every_thread_newest_run_first_and_only_the_callers():
-    listed = await _service(_fake_gi(), _store_with_runs()).list_files()
+async def test_every_thread_history_newest_first_with_its_thread_and_run_and_only_the_callers():
+    store, contents = _alice_and_bob()
+    listed = await _service(_galaxy_with_histories(contents), store).list_files()
     assert listed["next_cursor"] is None
-    assert [(o["id"], o["thread_id"], o["run_id"]) for o in listed["items"]] == [
-        ("d3", "t2", "run_b"), ("d1", "t1", "run_a"), ("d2", "t1", "run_a")]
-    assert listed["items"][0] == {"src": "hda", "id": "d3", "name": "d3.txt", "format": "txt", "state": "ok",
-                                  "thread_id": "t2",
-                                  "run_id": "run_b", "created_at": "2026-11-02T10:00:00Z"}
+    assert [(i["src"], i["id"], i["thread_id"], i["run_id"]) for i in listed["items"]] == [
+        ("hda", "d3", "t2", "run_b"), ("hdca", "c1", "t1", "run_a"), ("hda", "d1", "t1", "run_a"),
+        ("hda", "u1", "t1", None)]
+    assert listed["items"][0] == {"src": "hda", "id": "d3", "name": "d3.txt", "hid": 1, "state": "ok",
+                                  "format": "txt", "genome_build": None, "thread_id": "t2", "run_id": "run_b",
+                                  "created_at": "2026-11-02T10:00:05.000001"}
+    assert listed["items"][1] == {"src": "hdca", "id": "c1", "name": "c1 list", "hid": 3, "state": "ok",
+                                  "collection_type": "list", "thread_id": "t1", "run_id": "run_a",
+                                  "created_at": "2026-11-01T10:00:06.000001"}
 
 
-async def test_no_runs_no_files():
+async def test_no_thread_histories_no_files():
     assert await _service(_fake_gi()).list_files() == {"items": [], "next_cursor": None}
 
 
-async def test_pages_return_every_output_once_even_when_a_run_starts_between_pages():
-    store = _store_with_runs()
-    svc = _service(_fake_gi(), store)
+async def test_files_in_every_state_are_listed_as_galaxy_has_them():
+    store = MemoryStore()
+    store.histories[("alice", "t1")] = "hist1"
+    gi = _galaxy_with_histories({"hist1": [_ds("q", 1, "2026-11-01T01", state="queued", ext="auto"),
+                                           _ds("e", 2, "2026-11-01T02", state="error")]})
+    items = (await _service(gi, store).list_files())["items"]
+    assert [(i["id"], i["state"], i["format"]) for i in items] == [("e", "error", "txt"), ("q", "queued", "auto")]
+
+
+async def test_pages_give_every_file_once_even_when_one_is_made_between_pages():
+    store, contents = _alice_and_bob()
+    svc = _service(_galaxy_with_histories(contents), store)
     first = await svc.list_files(limit=2)
-    assert [o["id"] for o in first["items"]] == ["d3", "d1"] and first["next_cursor"]
-    store.runs[("alice", "run_new")] = _ended_run("run_new", "t3", "2026-11-04T10:00:00Z", ["d7"])
+    assert [i["id"] for i in first["items"]] == ["d3", "c1"] and first["next_cursor"]
+    contents["hist2"].append(_ds("new", 2, "2026-11-04T10:00:00.000001"))
     second = await svc.list_files(cursor=first["next_cursor"], limit=2)
-    assert [o["id"] for o in second["items"]] == ["d2"] and second["next_cursor"] is None
+    assert [i["id"] for i in second["items"]] == ["d1", "u1"] and second["next_cursor"] is None
 
 
-async def test_a_run_still_going_lists_the_outputs_galaxy_has_finished():
-    svc = _service(_fake_gi())
-    run, _ = await svc.start_run("t1", "prop_8", "req-1", TARGET, INPUTS, {})
-    listed = await svc.list_files()
-    assert [(o["id"], o["run_id"]) for o in listed["items"]] == [("o1", run["id"])]  # j2 is still running
-
-
-async def test_paging_a_run_whose_earlier_job_finishes_later_neither_skips_nor_repeats():
-    gi = _fake_gi()
-    jobs = {"j1": {"id": "j1", "state": "running", "outputs": {"out1": {"id": "o1", "src": "hda"}}},
-            "j2": {"id": "j2", "state": "ok", "outputs": {"out1": {"id": "o2", "src": "hda"}}}}
-    gi.jobs.show_job.side_effect = lambda job_id, full_details=False: dict(jobs[job_id])
+async def test_a_tool_run_still_going_names_its_outputs_and_batch_collections():
+    gi = _galaxy_with_histories({})
+    response = dict(gi.make_post_request.return_value, implicit_collections=[{"id": "batch1"}])
+    gi.make_post_request.return_value = response
     store = MemoryStore()
-    store.runs[("alice", "run_old")] = _ended_run("run_old", "t1", "2026-11-01T10:00:00Z", ["d1"])
     svc = _service(gi, store)
-    await svc.start_run("t2", "prop_8", "req-1", TARGET, INPUTS, {})
+    run, _ = await svc.start_run("t1", "prop_8", "req-1", TARGET, INPUTS, {})
+    contents = {"hist1": [_ds("o2", 2, "2026-11-01T10:00:01", state="running"),
+                          _coll("batch1", 3, "2026-11-01T10:00:02")]}
+    svc = _service(_galaxy_with_histories(contents), store)
+    items = (await svc.list_files())["items"]
+    assert [(i["id"], i["state"], i["run_id"]) for i in items] == [("batch1", "ok", run["id"]),
+                                                                   ("o2", "running", run["id"])]
 
-    first = await svc.list_files(limit=1)
-    assert [o["id"] for o in first["items"]] == ["o2"] and first["next_cursor"]
-    jobs["j1"]["state"] = "ok"  # Galaxy now lists j1's output before j2's
-    second = await svc.list_files(cursor=first["next_cursor"], limit=5)
 
-    assert [o["id"] for o in second["items"]] == ["o1", "d1"] and second["next_cursor"] is None
-
-
-async def test_a_run_galaxy_cant_read_keeps_its_stored_outputs_and_the_rest_are_listed():
-    gi = _fake_gi()
+async def test_a_workflow_run_names_its_output_collections():
+    gi = _galaxy_with_histories({"hist1": [_coll("wf_out", 1, "2026-11-01T10:00:00")]})
+    gi.invocations.show_invocation.return_value = {"state": "scheduled", "outputs": {},
+                                                   "output_collections": {"counts": {"id": "wf_out", "src": "hdca"}}}
+    gi.invocations.get_invocation_step_jobs_summary.return_value = [{"states": {"running": 1}}]
     store = MemoryStore()
-    store.runs[("alice", "run_done")] = _ended_run("run_done", "t1", "2026-11-01T10:00:00Z", ["d1"])
-    going = {**_ended_run("run_going", "t2", "2026-11-02T10:00:00Z", ["d5"]),
-             "status": "running", "galaxy_state": "running", "job_ids": ["j1", "j2"]}
-    store.runs[("alice", "run_going")] = going
-    gi.jobs.show_job.side_effect = GalaxyConnectionError("down", body="{}", status_code=500)
+    store.histories[("alice", "t1")] = "hist1"
+    store.runs[("alice", "run_wf")] = {**_ended_run("run_wf", "t1", "2026-11-01T09:00:00Z", []),
+                                       "status": "running", "galaxy_state": "running", "invocation_id": "inv1",
+                                       "target": {"type": "workflow", "id": "wf1", "version": "1", "name": "RNA"}}
+    items = (await _service(gi, store).list_files())["items"]
+    assert [(i["id"], i["run_id"]) for i in items] == [("wf_out", "run_wf")]
 
-    page = _client(_service(gi, store)).get("/v1/galaxy/files")
 
-    assert page.status_code == 200
-    assert [(o["id"], o["run_id"]) for o in page.json()["items"]] == [("d5", "run_going"), ("d1", "run_done")]
+async def test_a_history_galaxy_cant_read_is_left_out_and_the_rest_are_listed():
+    store, contents = _alice_and_bob()
+    contents["hist1"] = GalaxyConnectionError("gone", body="{}", status_code=404)
+    page = _client(_service(_galaxy_with_histories(contents), store)).get("/v1/galaxy/files")
+    assert page.status_code == 200 and [i["id"] for i in page.json()["items"]] == ["d3"]
+
+
+async def test_galaxy_rejecting_the_key_fails_the_listing():
+    store, contents = _alice_and_bob()
+    contents["hist1"] = GalaxyConnectionError("bad key", body="{}", status_code=401)
+    with pytest.raises(GalaxyRunsError) as e:
+        await _service(_galaxy_with_histories(contents), store).list_files()
+    assert e.value.status_code == 401
 
 
 def _passes_file_service_checks(item):
-    """The file service's item checks, as #106 lists them; one failing item rejects its whole page."""
+    """The file service's item checks; one failing item rejects its whole page."""
     def str_or_none(v):
         return v is None or isinstance(v, str)
     return (item.get("src") in ("hda", "hdca") and isinstance(item.get("id"), str)
             and all(str_or_none(item.get(k)) for k in ("name", "state", "format", "collection_type"))
-            and ("hid" not in item or (isinstance(item["hid"], int) and not isinstance(item["hid"], bool)))
+            and (item.get("hid") is None or (isinstance(item["hid"], int) and not isinstance(item["hid"], bool)))
             and isinstance(item.get("thread_id"), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", item["thread_id"])
-            and ("run_id" not in item or (isinstance(item["run_id"], str) and 1 <= len(item["run_id"]) <= 128)))
+            and (item.get("run_id") is None or (isinstance(item["run_id"], str) and 1 <= len(item["run_id"]) <= 128)))
 
 
 async def test_every_file_passes_the_file_service_checks():
-    store = _store_with_runs()
-    svc = _service(_fake_gi(), store)
-    await svc.start_run("t1", "prop_8", "req-1", TARGET, INPUTS, {})  # a run still going, read from Galaxy
-    items = _client(svc).get("/v1/galaxy/files").json()["items"]
+    store, contents = _alice_and_bob()
+    items = _client(_service(_galaxy_with_histories(contents), store)).get("/v1/galaxy/files").json()["items"]
     assert len(items) == 4
     assert all(_passes_file_service_checks(i) for i in items), items
-    assert {(i["src"], i["state"]) for i in items} == {("hda", "ok")}
+    assert "format" not in items[1] and "collection_type" not in items[0]
 
 
-async def test_a_run_whose_thread_id_the_file_service_cant_accept_is_left_out():
-    store = _store_with_runs()
-    for run_id, thread_id in [("run_dot", "chat.42"), ("run_space", "my chat"), ("run_long", "t" * 257)]:
-        store.runs[("alice", run_id)] = _ended_run(run_id, thread_id, "2026-11-05T10:00:00Z", [f"x_{run_id}"])
-    listed = await _service(_fake_gi(), store).list_files()
-    assert [o["id"] for o in listed["items"]] == ["d3", "d1", "d2"]
+async def test_a_thread_whose_id_the_file_service_cant_accept_is_left_out():
+    store, contents = _alice_and_bob()
+    for thread_id in ("chat.42", "my chat", "t" * 257):
+        store.histories[("alice", thread_id)] = f"h-{thread_id}"
+        contents[f"h-{thread_id}"] = [_ds(f"x-{len(thread_id)}", 1, "2026-11-09T00:00:00")]
+    listed = await _service(_galaxy_with_histories(contents), store).list_files()
+    assert [i["id"] for i in listed["items"]] == ["d3", "c1", "d1", "u1"]
 
 
 def test_files_route_pages_and_refuses_a_bad_cursor_or_limit():
-    client = _client(_service(_fake_gi(), _store_with_runs()))
-    page = client.get("/v1/galaxy/files", params={"limit": 2})
-    assert page.status_code == 200 and [o["id"] for o in page.json()["items"]] == ["d3", "d1"]
+    store, contents = _alice_and_bob()
+    client = _client(_service(_galaxy_with_histories(contents), store))
+    page = client.get("/v1/galaxy/files", params={"limit": 3})
+    assert page.status_code == 200 and [i["id"] for i in page.json()["items"]] == ["d3", "c1", "d1"]
     rest = client.get("/v1/galaxy/files", params={"cursor": page.json()["next_cursor"]}).json()
-    assert [o["id"] for o in rest["items"]] == ["d2"] and rest["next_cursor"] is None
+    assert [i["id"] for i in rest["items"]] == ["u1"] and rest["next_cursor"] is None
+    old_style = "WyIyMDI2LTExLTAxVDEwOjAwOjAwWiIsICJydW5fYSIsICJkMSJd"  # [created_at, run_id, dataset_id]
+    assert client.get("/v1/galaxy/files", params={"cursor": old_style}).status_code == 400
     assert client.get("/v1/galaxy/files", params={"cursor": "not-a-cursor"}).status_code == 400
     assert client.get("/v1/galaxy/files", params={"limit": 0}).status_code == 400
     assert client.get("/v1/galaxy/files", params={"limit": 201}).status_code == 400
