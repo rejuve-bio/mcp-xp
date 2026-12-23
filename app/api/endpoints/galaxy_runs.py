@@ -17,8 +17,8 @@ from app.context import current_api_key
 from app.galaxy import GalaxyClient
 from app.persistence import MongoStore
 from app.api.schemas.galaxy_runs import (
-    Dataset, Description, DescribeRequest, ImportedDataset, ImportRequest, Link, LinkRequest, Problem, Run, RunList,
-    RunRequest, SearchList, ThreadFiles, Validation, ValidateRequest,
+    Dataset, Description, DescribeRequest, ImportedDataset, ImportRequest, Link, LinkRequest, GalaxyFileList, Problem,
+    Run, RunList, RunRequest, SearchList, ThreadFiles, Validation, ValidateRequest,
 )
 from app.galaxy_runs import datasets
 from app.galaxy_runs.service import GalaxyRuns, GalaxyRunsError
@@ -127,6 +127,20 @@ async def start_run(body: RunRequest, response: Response, svc: GalaxyRuns = Depe
 async def list_runs(thread_id: str = Query(..., min_length=1, max_length=256), svc: GalaxyRuns = Depends(galaxy_runs)):
     try:
         return await svc.list_runs(thread_id)
+    except GalaxyRunsError as e:
+        raise _http(e)
+
+
+@router.get("/files", summary="The datasets and collections in all the user's thread histories, newest first",
+            response_model=GalaxyFileList, response_model_exclude_unset=True, responses=_errors(400))
+async def list_files(cursor: Optional[str] = Query(None, min_length=1, max_length=512),
+                     limit: int = Query(50, ge=1, le=200), svc: GalaxyRuns = Depends(galaxy_runs)):
+    """Items as /threads/{id}/files gives them, plus `thread_id`, `run_id` (null unless one of the user's runs
+    made it) and `created_at`. Datasets and collections in every state are listed, uploads and imports
+    included; hidden and deleted ones aren't. Threads whose id the file service can't accept are left out.
+    """
+    try:
+        return await svc.list_files(cursor, limit)
     except GalaxyRunsError as e:
         raise _http(e)
 
