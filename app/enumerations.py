@@ -125,7 +125,13 @@ class CollectionNames(Enum):
     INVOCATION_RESULTS = "InvocationResults"
     DELETED_INVOCATIONS = "DeletedInvocation"
     INVOCATION_STATES = "InvocationStates"
-    
+    INVOCATION_META = "InvocationMeta"
+    GALAXY_THREAD_HISTORIES = "GalaxyThreadHistories"
+    GALAXY_RUNS = "GalaxyRuns"
+    GALAXY_RUN_REQUESTS = "GalaxyRunRequests"
+    GALAXY_DATASET_IMPORTS = "GalaxyDatasetImports"
+    GALAXY_TOOL_INSTALLS = "GalaxyToolInstalls"
+
 class IndexingResponses(Enum):
     PENDING_MESSAGE = "Data Indexing in progress."
     COMPLETE_MESSAGE = "Indexing Completed."
