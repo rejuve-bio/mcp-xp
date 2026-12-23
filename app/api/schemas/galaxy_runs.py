@@ -119,10 +119,28 @@ class InputDescription(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class Rule(BaseModel):
+    id: str = Field(..., description="The rule's first input path; validate's errors and warnings are keyed by it")
+    needs_one_of: List[str] = Field(..., description="Input paths of which at least one should be set before a run")
+    label: str = Field(..., description="The settings' labels, to name them in a question")
+    when: Optional[Dict[str, Any]] = Field(None, description="Applies only when these choices are made")
+    tests: int = Field(..., description="How many of the tool's tests back the rule")
+    enforced: bool = Field(..., description="Backed by 2+ tests and naming 2+ settings: an empty rule fails "
+                                            "validate and a run with it is refused with 422. Otherwise only a warning")
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "id": "limits|min_length", "needs_one_of": ["limits|min_length", "limits|max_length", "changes|trim"],
+        "label": "Minimum length, Maximum length, Trim ends", "tests": 3, "enforced": True}})
+
+
 class Description(BaseModel):
     target: TargetOut
     inputs: List[InputDescription]
     all_count: int = Field(..., description="Every setting the tool or workflow has")
+    rules: Optional[List[Rule]] = Field(None, description=(
+        "Tools only. Groups of optional settings the tool's own tests show it needs at least one of "
+        "(Galaxy's form marks each optional), anywhere in the form. Their inputs are kept in the trimmed "
+        "description. Validate lists the empty ones in rules_failed; an empty enforced rule is refused with 422."))
 
     model_config = ConfigDict(json_schema_extra={"example": {
         "target": {"type": "tool", "id": FASTP, "version": "1.3.7+galaxy0", "name": "fastp"},
@@ -133,12 +151,18 @@ class Description(BaseModel):
              "matches": [{"src": "hda", "id": "f2db41e1fa331b3e", "name": "reads_R1.fastq.gz", "hid": 1}]},
             {"path": "single_paired|in2", "label": "Input 2", "type": "data", "formats": ["fastqsanger", "fastqsanger.gz"],
              "when": {"single_paired|single_paired_selector": "paired"}}],
-        "all_count": 41}})
+        "all_count": 41, "rules": []}})
 
 
 class Validation(BaseModel):
     valid: bool
     errors: Dict[str, str] = Field(..., description="Per input path; includes 'Still uploading' for files not ready yet")
+    warnings: Dict[str, str] = Field(default_factory=dict, description=(
+        "Always empty for workflows. Rules a tool's tests suggest but too weakly to enforce, keyed by rule id; the run may fail "
+        "in Galaxy but is not refused"))
+    rules_failed: List[Rule] = Field(default_factory=list, description=(
+        "Always empty for workflows. Every rule the inputs leave empty, enforced or not, in describe's rules "
+        "shape; use it rather than parsing error keys"))
 
     model_config = ConfigDict(json_schema_extra={"example": {"valid": False, "errors": {"single_paired|in2": "Still uploading"}}})
 
@@ -282,3 +306,65 @@ class Dataset(BaseModel):
     model_config = ConfigDict(json_schema_extra={"example": {
         "id": "f2db41e1fa331b3e", "name": "reads_R1.fastq.gz", "format": "fastqsanger.gz", "size": 1288490188,
         "state": "queued", "history_id": "1cd8e2f6b131e891", "created_at": "2026-10-09T10:02:00Z"}})
+
+
+# ---------------------------------------------------------------- ToolShed search (tools not yet installed)
+
+class ToolShedRepository(BaseModel):
+    owner: str
+    name: str
+    description: str
+    changeset_revision: Optional[str] = Field(..., description="Latest installable revision; null when none is")
+    tool_ids: List[str] = Field(..., description="Full ToolShed ids of that revision's tools")
+    installed: bool = Field(..., description="The latest installable revision (changeset_revision) is installed "
+                                             "on this Galaxy, so tool_ids can be run")
+    installed_revision: Optional[str] = Field(..., description="The newest revision installed on this Galaxy, maybe "
+                                                               "older than changeset_revision; null when none is")
+
+
+class ToolShedSearchList(BaseModel):
+    items: List[ToolShedRepository]
+
+    model_config = ConfigDict(json_schema_extra={"example": {"items": [{
+        "owner": "iuc", "name": "fastp", "description": "Fast all-in-one preprocessing for FASTQ files",
+        "changeset_revision": "bca43867b6f4", "tool_ids": ["toolshed.g2.bx.psu.edu/repos/iuc/fastp/fastp/1.4.0+galaxy1"],
+        "installed": False, "installed_revision": "4990e6f1348f"}]}})
+
+
+# ---------------------------------------------------------------- ToolShed installs
+
+class InstallRequest(BaseModel):
+    owner: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-]+$")
+    name: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-]+$")
+    changeset_revision: Optional[str] = Field(None, pattern=r"^[0-9a-f]{12,40}$",
+                                              description="Defaults to the newest installable revision")
+    client_request_id: str = Field(..., min_length=1, max_length=128, description="Same id on a retry returns the stored install")
+    tool_shed: str = Field("toolshed.g2.bx.psu.edu", max_length=256, description="Only the main ToolShed is accepted")
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "owner": "iuc", "name": "fastp", "changeset_revision": "e6bf0b6e0ad4",
+        "client_request_id": "b7e1c9d2-3f4a-4b5c-8d6e-7f8091a2b3c4"}})
+
+
+class InstalledTool(BaseModel):
+    id: str
+    version: Optional[str] = None
+
+
+class Install(BaseModel):
+    id: str
+    tool_shed: str
+    owner: str
+    name: str
+    changeset_revision: str
+    status: Literal["installing", "installed", "failed"]
+    tools: List[InstalledTool] = Field(..., description="Once installed: ready for /describe and /runs")
+    error: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "id": "install_3f9a1c2b7d4e", "tool_shed": "toolshed.g2.bx.psu.edu", "owner": "iuc", "name": "fastp",
+        "changeset_revision": "e6bf0b6e0ad4", "status": "installed",
+        "tools": [{"id": FASTP, "version": "1.3.7+galaxy0"}], "error": None,
+        "created_at": "2026-10-09T10:02:00Z", "updated_at": "2026-10-09T10:09:30Z"}})
