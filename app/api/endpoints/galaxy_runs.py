@@ -92,7 +92,7 @@ async def describe(body: DescribeRequest, full: bool = Query(False, description=
 
 
 @router.post("/validate", summary="Check inputs with Galaxy without running anything", response_model=Validation,
-             responses=_errors(400, 404))
+             response_model_exclude_none=True, responses=_errors(400, 404))
 async def validate(body: ValidateRequest, svc: GalaxyRuns = Depends(galaxy_runs)):
     try:
         return await svc.validate(body.thread_id, body.target.model_dump(), body.inputs, body.parameters)
